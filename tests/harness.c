@@ -354,7 +354,11 @@ int main(int argc, char **argv)
 		pump("glissement du curseur", 120);
 		save("p04_glissement.png");
 		core_mouse_up(BTN_LEFT, W - 6, 34 + 400, 0);
-		core_key('D', LMOD_CTRL);
+		core_mouse_move(W - 6 - 34 * 4 + 17, 17, 0);   /* bouton « propriétés » (i) */
+		save("p05a_bouton.png");
+		core_mouse_down(BTN_LEFT, W - 6 - 34 * 4 + 17, 17, 0);
+		core_mouse_up(BTN_LEFT, W - 6 - 34 * 4 + 17, 17, 0);
+		core_mouse_move(W / 2, H / 2, 0);
 		save("p05_proprietes.png");
 		core_key('C', LMOD_CTRL);
 		printf("--- presse-papiers ---\n%s--- fin ---\n", last_clipboard);

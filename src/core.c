@@ -36,6 +36,7 @@
 #include <ctype.h>
 #include <limits.h>
 #include <math.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -62,7 +63,7 @@ enum { J_IDLE, J_QUEUED, J_RUNNING, J_DONE, J_READY, J_FAILED };
 enum { PK_NONE, PK_FLAT, PK_GRAY, PK_GRAY_RAW, PK_COLOR, PK_COLOR_RAW };
 enum { FIT_NONE, FIT_PAGE, FIT_WIDTH };
 enum { DRAG_NONE, DRAG_PAN, DRAG_ZOOM, DRAG_VBAR, DRAG_HBAR, DRAG_AUTO, DRAG_SELECT };
-enum { HIT_NONE = 0, HIT_PLUS, HIT_OPENWITH, HIT_VIEW, HIT_ROT_CCW, HIT_ROT_CW, HIT_TAB = 100000, HIT_CLOSE = 200000 };
+enum { HIT_NONE = 0, HIT_PLUS, HIT_OPENWITH, HIT_VIEW, HIT_ROT_CCW, HIT_ROT_CW, HIT_PROPS, HIT_TAB = 100000, HIT_CLOSE = 200000 };
 
 typedef struct Job Job;
 typedef struct Tab Tab;
@@ -120,6 +121,10 @@ typedef struct {
 
 typedef struct { int first, n; double top, h; } Row;
 
+/* ligne du panneau des propriétés : libellé / valeur, intertitre, dimensions d'un groupe de pages */
+enum { PL_KV, PL_HEAD, PL_SIZE, PL_SIZE_CUR };
+typedef struct { char label[64]; char value[700]; int kind; } PropLine;
+
 /* propriétés du document (Ctrl+D) : clés MuPDF et libellés, dans l'ordre d'affichage */
 enum { INFO_FORMAT, INFO_ENCRYPTION, INFO_TITLE, INFO_AUTHOR, INFO_SUBJECT, INFO_KEYWORDS,
 	INFO_CREATOR, INFO_PRODUCER, INFO_CREATED, INFO_MODIFIED, NINFO };
@@ -164,7 +169,9 @@ struct Tab {
 	int thumb_want;                    /* miniature de la page 1 à faire dès que sa display list est prête */
 	int home;                          /* onglet « Accueil » (fichiers récents), sans document */
 	char *info[NINFO];                 /* propriétés du document (lues à l'ouverture), NULL si absentes */
-	long long file_size;
+	long long file_size, file_mtime;
+	PropLine *xprops;                  /* propriétés techniques : analysées à la première ouverture du panneau */
+	int nxprops, xprops_cap, xscanned;
 };
 
 /* Miniature pour l'historique : une copie de la display list de la page 1, rendue par un
@@ -1320,6 +1327,9 @@ static void free_info(Tab *t)
 {
 	int k;
 	for (k = 0; k < NINFO; k++) { free(t->info[k]); t->info[k] = NULL; }
+	free(t->xprops);
+	t->xprops = NULL;
+	t->nxprops = t->xprops_cap = t->xscanned = 0;
 }
 
 /* Propriétés du document, lues une fois à l'ouverture (fil principal : t->doc est libre à ce moment) */
@@ -1327,7 +1337,6 @@ static void read_info(Tab *t)
 {
 	char buf[1024];
 	int k;
-	long long mt;
 	free_info(t);
 	for (k = 0; k < NINFO; k++) {
 		int n = -1;
@@ -1339,7 +1348,7 @@ static void read_info(Tab *t)
 			if (buf[0] && !(k == INFO_ENCRYPTION && !strcmp(buf, "None"))) t->info[k] = strdup(buf);
 		}
 	}
-	if (!platform_file_info(t->path, &t->file_size, &mt)) t->file_size = -1;
+	if (!platform_file_info(t->path, &t->file_size, &t->file_mtime)) t->file_size = -1;
 }
 
 static void tab_clear(Tab *t)
@@ -3046,7 +3055,9 @@ static void ensure_icons(void)
 
 /* ---------- barre d'onglets ---------- */
 
-typedef struct { float x0, tab_w, avail_x1, plus_x0, plus_x1, ow_x0, vm_x0, ccw_x0, cw_x0, btn_w, top; } BarLayout;
+typedef struct { float x0, tab_w, avail_x1, plus_x0, plus_x1, ow_x0, pr_x0, vm_x0, ccw_x0, cw_x0, btn_w, top; } BarLayout;
+
+static void line_quad(float x0, float y0, float x1, float y1, float w, unsigned argb);
 
 static void bar_layout(BarLayout *L)
 {
@@ -3056,7 +3067,8 @@ static void bar_layout(BarLayout *L)
 	L->cw_x0 = win_w - pad - L->btn_w;
 	L->ccw_x0 = L->cw_x0 - L->btn_w;
 	L->vm_x0 = L->ccw_x0 - L->btn_w;
-	L->ow_x0 = L->vm_x0 - L->btn_w - 6 * ui;
+	L->pr_x0 = L->vm_x0 - L->btn_w;
+	L->ow_x0 = L->pr_x0 - L->btn_w - 6 * ui;
 	L->x0 = pad;
 	L->avail_x1 = L->ow_x0 - pad - plus_w;
 	avail = fmaxf(L->avail_x1 - L->x0, 1);
@@ -3093,6 +3105,7 @@ static int bar_hit(int x, int y)
 	if (x >= L.cw_x0 && x < L.cw_x0 + L.btn_w) return HIT_ROT_CW;
 	if (x >= L.ccw_x0 && x < L.ccw_x0 + L.btn_w) return HIT_ROT_CCW;
 	if (x >= L.vm_x0 && x < L.vm_x0 + L.btn_w) return HIT_VIEW;
+	if (x >= L.pr_x0 && x < L.pr_x0 + L.btn_w) return HIT_PROPS;
 	if (x >= L.ow_x0 && x < L.ow_x0 + L.btn_w) return HIT_OPENWITH;
 	if (x >= L.plus_x0 && x < L.plus_x1) return HIT_PLUS;
 	if (x >= L.avail_x1 || y < L.top) return HIT_NONE;
@@ -3186,6 +3199,20 @@ static void draw_tabbar(void)
 			gfx_image(icon_open, 0, 0, (float)iw, (float)iw, ix, iy, ix + iw, iy + iw, col);
 		}
 	}
+	/* bouton « propriétés du document » : un « i » dans un cercle */
+	{
+		float b0 = 4 * ui, b1 = bar_h - 4 * ui, cx = floorf(L.pr_x0 + L.btn_w / 2) + 0.5f, cy = floorf(bar_h / 2.0f) + 0.5f;
+		float r = 8 * ui, lw = 1.5f * ui;
+		int on = has_doc(), k;
+		unsigned col = on ? (hover == HIT_PROPS || show_props ? 0xffffffff : 0xffc8ccd2) : 0x60c8ccd2;
+		if ((hover == HIT_PROPS || show_props) && on) gfx_rect(L.pr_x0 + 2 * ui, b0, L.pr_x0 + L.btn_w - 2 * ui, b1, 0xff3a3d42);
+		for (k = 0; k < 32; k++) {
+			float a0 = k * 6.2831853f / 32, a1 = (k + 1) * 6.2831853f / 32;
+			line_quad(cx + r * cosf(a0), cy + r * sinf(a0), cx + r * cosf(a1), cy + r * sinf(a1), lw, col);
+		}
+		gfx_rect(cx - 0.9f * ui, cy - 1.5f * ui, cx + 0.9f * ui, cy + 4.5f * ui, col);    /* jambage */
+		gfx_rect(cx - 0.9f * ui, cy - 4.8f * ui, cx + 0.9f * ui, cy - 3.0f * ui, col);    /* point */
+	}
 	/* bouton « affichage » (une / deux pages, continu / page par page) */
 	{
 		float b0 = 4 * ui, b1 = bar_h - 4 * ui;
@@ -3223,6 +3250,7 @@ static void draw_tooltip(void)
 	switch (hover) {
 	case HIT_PLUS: s = "Nouvel onglet : fichiers r\xc3\xa9""cents  (Ctrl+T)"; x = L.plus_x0; break;
 	case HIT_OPENWITH: s = "Ouvrir avec un autre logiciel  (Ctrl+Maj+O)"; x = L.ow_x0; break;
+	case HIT_PROPS: s = "Propri\xc3\xa9t\xc3\xa9s du document : auteur, logiciel, polices, calques, dimensions des pages  (Ctrl+D)"; x = L.pr_x0; break;
 	case HIT_VIEW: s = "Affichage : une ou deux pages, continu ou page par page  (D, Maj+D, C)"; x = L.vm_x0; break;
 	case HIT_ROT_CCW: s = "Rotation antihoraire  (Maj+R)"; x = L.ccw_x0; break;
 	case HIT_ROT_CW: s = "Rotation horaire  (R)"; x = L.cw_x0; break;
@@ -3447,7 +3475,7 @@ static const char *help_lines[][2] = {
 	{ "Molette = zoom ou d\xc3\xa9""filement", "M" },
 	{ "Recharger le fichier", "F5" },
 	{ "Plein \xc3\xa9""cran", "F11" },
-	{ "Propri\xc3\xa9t\xc3\xa9s du document (dimensions des pages)", "Ctrl+D" },
+	{ "Propri\xc3\xa9t\xc3\xa9s du document, dimensions des pages", "Ctrl+D  ou bouton (i)" },
 	{ "Quitter", "Ctrl+Q" },
 };
 
@@ -3565,8 +3593,6 @@ static void fmt_bytes(long long v, char *buf, size_t n)
 	}
 }
 
-enum { PL_KV, PL_HEAD, PL_SIZE, PL_SIZE_CUR };
-typedef struct { char label[64]; char value[700]; int kind; } PropLine;
 static PropLine *plines;
 static int nplines, plines_cap;
 
@@ -3581,6 +3607,299 @@ static void pl_add(int kind, const char *label, const char *value)
 	l->kind = kind;
 	snprintf(l->label, sizeof l->label, "%s", label);
 	snprintf(l->value, sizeof l->value, "%s", value ? value : "");
+}
+
+/* date d'enregistrement du fichier (valeur de platform_file_info) en heure locale */
+static void fmt_file_time(long long mt, char *buf, size_t n)
+{
+	time_t sec;
+	struct tm *tm;
+#ifdef _WIN32
+	sec = (time_t)((mt - 116444736000000000LL) / 10000000);   /* FILETIME : 100 ns depuis 1601 */
+#else
+	sec = (time_t)(mt / 1000000000LL);
+#endif
+	buf[0] = 0;
+	if (mt <= 0 || !(tm = localtime(&sec))) return;
+	snprintf(buf, n, "%02d/%02d/%04d  %02d:%02d", tm->tm_mday, tm->tm_mon + 1, tm->tm_year + 1900, tm->tm_hour, tm->tm_min);
+}
+
+static void xp_add(Tab *t, int kind, const char *label, const char *value)
+{
+	PropLine *l;
+	if (t->nxprops == t->xprops_cap) {
+		t->xprops_cap = t->xprops_cap ? t->xprops_cap * 2 : 32;
+		t->xprops = realloc(t->xprops, t->xprops_cap * sizeof *t->xprops);
+	}
+	l = &t->xprops[t->nxprops++];
+	l->kind = kind;
+	snprintf(l->label, sizeof l->label, "%s", label);
+	snprintf(l->value, sizeof l->value, "%s", value ? value : "");
+}
+
+/* Analyse des ressources (polices, images) : chaque objet n'est vu qu'une fois */
+typedef struct {
+	pdf_document *pdf;
+	unsigned char *seen;
+	int nseen;
+	char **fonts;                 /* « Nom » ou « Nom  (non incorporée) », sans doublon */
+	int nfonts, fonts_cap, images, missing;
+	double deadline;
+	int partial;
+} Scan;
+
+static int scan_seen(Scan *sc, pdf_obj *o)
+{
+	int num = pdf_to_num(ctx, o);
+	if (num <= 0 || num >= sc->nseen) return 0;
+	if (sc->seen[num]) return 1;
+	sc->seen[num] = 1;
+	return 0;
+}
+
+static int font_embedded(pdf_obj *f)
+{
+	pdf_obj *fd = pdf_dict_get(ctx, f, PDF_NAME(FontDescriptor));
+	if (!fd) {
+		pdf_obj *df = pdf_array_get(ctx, pdf_dict_get(ctx, f, PDF_NAME(DescendantFonts)), 0);
+		fd = pdf_dict_get(ctx, df, PDF_NAME(FontDescriptor));
+	}
+	if (pdf_name_eq(ctx, pdf_dict_get(ctx, f, PDF_NAME(Subtype)), PDF_NAME(Type3))) return 1;
+	return pdf_dict_get(ctx, fd, PDF_NAME(FontFile)) || pdf_dict_get(ctx, fd, PDF_NAME(FontFile2)) ||
+		pdf_dict_get(ctx, fd, PDF_NAME(FontFile3));
+}
+
+static void scan_font(Scan *sc, pdf_obj *f)
+{
+	const char *name = pdf_dict_get_name(ctx, f, PDF_NAME(BaseFont));
+	char buf[200];
+	int i, emb;
+	if (scan_seen(sc, f)) return;
+	if (!name || !*name) name = pdf_name_eq(ctx, pdf_dict_get(ctx, f, PDF_NAME(Subtype)), PDF_NAME(Type3)) ? "Type 3" : "(sans nom)";
+	if (strlen(name) > 7 && name[6] == '+') name += 7;   /* préfixe de sous-ensemble « ABCDEF+ » */
+	emb = font_embedded(f);
+	snprintf(buf, sizeof buf, "%s%s", name, emb ? "" : "    (non incorpor\xc3\xa9""e)");
+	for (i = 0; i < sc->nfonts; i++) if (!strcmp(sc->fonts[i], buf)) return;
+	if (!emb) sc->missing++;
+	if (sc->nfonts == sc->fonts_cap) {
+		sc->fonts_cap = sc->fonts_cap ? sc->fonts_cap * 2 : 16;
+		sc->fonts = realloc(sc->fonts, sc->fonts_cap * sizeof *sc->fonts);
+	}
+	sc->fonts[sc->nfonts++] = strdup(buf);
+}
+
+static void scan_resources(Scan *sc, pdf_obj *res, int depth)
+{
+	pdf_obj *d;
+	int i, n;
+	if (!res || depth > 6 || scan_seen(sc, res)) return;
+	d = pdf_dict_get(ctx, res, PDF_NAME(Font));
+	n = pdf_dict_len(ctx, d);
+	for (i = 0; i < n; i++) scan_font(sc, pdf_dict_get_val(ctx, d, i));
+	d = pdf_dict_get(ctx, res, PDF_NAME(XObject));
+	n = pdf_dict_len(ctx, d);
+	for (i = 0; i < n; i++) {
+		pdf_obj *x = pdf_dict_get_val(ctx, d, i);
+		pdf_obj *st;
+		if (scan_seen(sc, x)) continue;
+		st = pdf_dict_get(ctx, x, PDF_NAME(Subtype));
+		if (pdf_name_eq(ctx, st, PDF_NAME(Image))) sc->images++;
+		else if (pdf_name_eq(ctx, st, PDF_NAME(Form))) scan_resources(sc, pdf_dict_get(ctx, x, PDF_NAME(Resources)), depth + 1);
+	}
+}
+
+static int count_outline(Scan *sc, pdf_obj *o, int depth)
+{
+	int n = 0;
+	while (o && depth < 50 && n < 100000 && !scan_seen(sc, o)) {
+		n += 1 + count_outline(sc, pdf_dict_get(ctx, o, PDF_NAME(First)), depth + 1);
+		o = pdf_dict_get(ctx, o, PDF_NAME(Next));
+	}
+	return n;
+}
+
+static int count_fields(Scan *sc, pdf_obj *arr, int depth)
+{
+	int i, n = 0, len = pdf_array_len(ctx, arr);
+	for (i = 0; i < len && depth < 30; i++) {
+		pdf_obj *f = pdf_array_get(ctx, arr, i), *kids;
+		if (scan_seen(sc, f)) continue;
+		kids = pdf_dict_get(ctx, f, PDF_NAME(Kids));
+		/* un champ dont les enfants n'ont pas de nom propre (simples widgets) compte pour un */
+		if (kids && pdf_dict_get(ctx, pdf_array_get(ctx, kids, 0), PDF_NAME(T))) n += count_fields(sc, kids, depth + 1);
+		else n++;
+	}
+	return n;
+}
+
+static int count_name_tree(Scan *sc, pdf_obj *node, int depth)
+{
+	int i, n = pdf_array_len(ctx, pdf_dict_get(ctx, node, PDF_NAME(Names))) / 2;
+	pdf_obj *kids = pdf_dict_get(ctx, node, PDF_NAME(Kids));
+	for (i = 0; i < pdf_array_len(ctx, kids) && depth < 30; i++) {
+		pdf_obj *k = pdf_array_get(ctx, kids, i);
+		if (!scan_seen(sc, k)) n += count_name_tree(sc, k, depth + 1);
+	}
+	return n;
+}
+
+/* valeur d'une propriété XMP « pdfaid:part » : attribut (part="2") ou élément (<pdfaid:part>2</…>) */
+static int xmp_value(const char *x, size_t len, const char *key, char *out, size_t n)
+{
+	const char *p = x, *end = x + len;
+	size_t kl = strlen(key);
+	while (p + kl < end && (p = memchr(p, key[0], end - p - kl)) != NULL) {
+		if (!memcmp(p, key, kl)) {
+			const char *q = p + kl;
+			size_t k = 0;
+			while (q < end && (*q == ' ' || *q == '=' || *q == '"' || *q == '\'' || *q == '>')) q++;
+			while (q < end && k + 1 < n && *q != '"' && *q != '\'' && *q != '<' && *q != ' ') out[k++] = *q++;
+			out[k] = 0;
+			if (k) return 1;
+		}
+		p++;
+	}
+	return 0;
+}
+
+static void add_yes_no(Tab *t, const char *label, int yes, const char *yes_s, const char *no_s)
+{
+	xp_add(t, PL_KV, label, yes ? yes_s : no_s);
+}
+
+/* Propriétés techniques, analysées à la première ouverture du panneau, avec une instance du
+   fichier à part (celle de l'onglet appartient aux threads de rendu) et une limite de temps. */
+static void props_scan(Tab *t)
+{
+	fz_document *d;
+	pdf_document *pdf;
+	Scan sc;
+	char buf[700];
+	int i, n;
+	if (t->xscanned) return;
+	t->xscanned = 1;
+	memset(&sc, 0, sizeof sc);
+	d = open_extra(ctx, t->path, t->password, t->npages);
+	pdf = d ? pdf_specifics(ctx, d) : NULL;
+	if (!pdf) {
+		xp_add(t, PL_HEAD, "Technique", NULL);
+		if (t->info[INFO_FORMAT]) xp_add(t, PL_KV, "Format", t->info[INFO_FORMAT]);
+		if (!d) xp_add(t, PL_KV, "Analyse", "fichier illisible (modifi\xc3\xa9 ou d\xc3\xa9plac\xc3\xa9 depuis l'ouverture ?)");
+		fz_drop_document(ctx, d);
+		return;
+	}
+	sc.pdf = pdf;
+	sc.deadline = platform_time() + 1.5;
+	fz_try(ctx) {
+		pdf_obj *root = pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Root)), *o;
+		int annots = 0, rotated = 0, nlayers, sig = 0;
+		char part[16], conf[16];
+		sc.nseen = pdf_xref_len(ctx, pdf) + 1;
+		sc.seen = calloc(sc.nseen, 1);
+		xp_add(t, PL_HEAD, "Technique", NULL);
+		snprintf(buf, sizeof buf, "PDF %d.%d", pdf_version(ctx, pdf) / 10, pdf_version(ctx, pdf) % 10);
+		xp_add(t, PL_KV, "Version", buf);
+		/* normes : PDF/A (métadonnées XMP), PDF/X (dictionnaire Info) */
+		buf[0] = 0;
+		o = pdf_dict_get(ctx, root, PDF_NAME(Metadata));
+		if (pdf_is_stream(ctx, o)) {
+			fz_buffer *xb = NULL;
+			fz_try(ctx) {
+				unsigned char *data;
+				size_t len;
+				xb = pdf_load_stream(ctx, o);
+				len = fz_buffer_storage(ctx, xb, &data);
+				if (xmp_value((const char *)data, len, "pdfaid:part", part, sizeof part)) {
+					if (!xmp_value((const char *)data, len, "pdfaid:conformance", conf, sizeof conf)) conf[0] = 0;
+					snprintf(buf, sizeof buf, "PDF/A-%s%s", part, conf);
+					for (i = 0; buf[i]; i++) if (buf[i] >= 'A' + 32 && buf[i] <= 'z') buf[i] -= 32;
+				}
+			}
+			fz_always(ctx) fz_drop_buffer(ctx, xb);
+			fz_catch(ctx) {}
+		}
+		{
+			const char *x = pdf_to_text_string(ctx, pdf_dict_gets(ctx, pdf_dict_get(ctx, pdf_trailer(ctx, pdf), PDF_NAME(Info)), "GTS_PDFXVersion"));
+			if (x && *x) snprintf(buf + strlen(buf), sizeof buf - strlen(buf), "%s%s", buf[0] ? ", " : "", x);
+		}
+		if (buf[0]) xp_add(t, PL_KV, "Norme", buf);
+		{
+			const char *lang = pdf_dict_get_text_string(ctx, root, PDF_NAME(Lang));
+			if (lang && *lang) xp_add(t, PL_KV, "Langue", lang);
+		}
+		add_yes_no(t, "Affichage web rapide", pdf_doc_was_linearized(ctx, pdf), "oui (lin\xc3\xa9""aris\xc3\xa9)", "non");
+		add_yes_no(t, "Structure (balis\xc3\xa9)", pdf_to_bool(ctx, pdf_dict_getp(ctx, root, "MarkInfo/Marked")),
+				"oui (accessible)", "non");
+		if (pdf_was_repaired(ctx, pdf)) xp_add(t, PL_KV, "\xc3\x89tat", "fichier ab\xc3\xaem\xc3\xa9, r\xc3\xa9par\xc3\xa9 \xc3\xa0 l'ouverture");
+		/* pages : ressources (polices, images), annotations, rotations */
+		pdf_load_page_tree(ctx, pdf);
+		for (i = 0; i < t->npages; i++) {
+			pdf_obj *pg = pdf_lookup_page_obj(ctx, pdf, i);
+			if (platform_time() > sc.deadline) { sc.partial = 1; break; }
+			annots += pdf_array_len(ctx, pdf_dict_get(ctx, pg, PDF_NAME(Annots)));
+			if (pdf_to_int(ctx, pdf_dict_get_inheritable(ctx, pg, PDF_NAME(Rotate))) % 360) rotated++;
+			scan_resources(&sc, pdf_dict_get_inheritable(ctx, pg, PDF_NAME(Resources)), 0);
+		}
+		if (rotated) { snprintf(buf, sizeof buf, "%d page%s tourn\xc3\xa9""e%s dans le fichier", rotated, rotated > 1 ? "s" : "", rotated > 1 ? "s" : ""); xp_add(t, PL_KV, "Rotation", buf); }
+		snprintf(buf, sizeof buf, "%d", annots);
+		xp_add(t, PL_KV, "Annotations", buf);
+		n = count_outline(&sc, pdf_dict_get(ctx, pdf_dict_get(ctx, root, PDF_NAME(Outlines)), PDF_NAME(First)), 0);
+		snprintf(buf, sizeof buf, "%d", n);
+		xp_add(t, PL_KV, "Signets", buf);
+		n = count_fields(&sc, pdf_dict_get(ctx, pdf_dict_get(ctx, root, PDF_NAME(AcroForm)), PDF_NAME(Fields)), 0);
+		fz_try(ctx) sig = pdf_count_signatures(ctx, pdf);
+		fz_catch(ctx) sig = 0;
+		if (n) { snprintf(buf, sizeof buf, "%d champ%s", n, n > 1 ? "s" : ""); xp_add(t, PL_KV, "Formulaire", buf); }
+		if (sig) { snprintf(buf, sizeof buf, "%d", sig); xp_add(t, PL_KV, "Signatures", buf); }
+		n = count_name_tree(&sc, pdf_dict_getp(ctx, root, "Names/EmbeddedFiles"), 0);
+		snprintf(buf, sizeof buf, "%d", n);
+		xp_add(t, PL_KV, "Pi\xc3\xa8""ces jointes", buf);
+		snprintf(buf, sizeof buf, "%d%s", sc.images, sc.partial ? "  (analyse partielle)" : "");
+		xp_add(t, PL_KV, "Images", buf);
+		nlayers = 0;
+		fz_try(ctx) nlayers = pdf_count_layers(ctx, pdf);
+		fz_catch(ctx) nlayers = 0;
+		snprintf(buf, sizeof buf, "%d", nlayers);
+		xp_add(t, PL_KV, "Calques", buf);
+		for (i = 0; i < nlayers && i < 200; i++) {
+			const char *ln = NULL;
+			fz_try(ctx) ln = pdf_layer_name(ctx, pdf, i);
+			fz_catch(ctx) ln = NULL;
+			xp_add(t, PL_KV, "", ln && *ln ? ln : "(sans nom)");
+		}
+		if (sc.nfonts == 0)
+			snprintf(buf, sizeof buf, "aucune%s", sc.partial ? "  (analyse partielle)" : "  (textes vectoris\xc3\xa9s ou absents : rien \xc3\xa0 s\xc3\xa9lectionner)");
+		else if (sc.missing)
+			snprintf(buf, sizeof buf, "%d, dont %d non incorpor\xc3\xa9""e%s%s", sc.nfonts, sc.missing, sc.missing > 1 ? "s" : "", sc.partial ? "  (analyse partielle)" : "");
+		else
+			snprintf(buf, sizeof buf, "%d, toutes incorpor\xc3\xa9""es%s", sc.nfonts, sc.partial ? "  (analyse partielle)" : "");
+		xp_add(t, PL_KV, "Polices", buf);
+		for (i = 0; i < sc.nfonts && i < 300; i++) xp_add(t, PL_KV, "", sc.fonts[i]);
+		if (sc.nfonts > 300) { snprintf(buf, sizeof buf, "\xe2\x80\xa6 et %d autres", sc.nfonts - 300); xp_add(t, PL_KV, "", buf); }
+		/* sécurité */
+		xp_add(t, PL_HEAD, "S\xc3\xa9""curit\xc3\xa9", NULL);
+		if (!t->info[INFO_ENCRYPTION]) xp_add(t, PL_KV, "Protection", "aucune");
+		else {
+			static const struct { int p; const char *l; } perms[] = {
+				{ FZ_PERMISSION_PRINT, "Impression" }, { FZ_PERMISSION_COPY, "Copie du texte" },
+				{ FZ_PERMISSION_EDIT, "Modification" }, { FZ_PERMISSION_ANNOTATE, "Annotations" },
+				{ FZ_PERMISSION_FORM, "Remplissage des formulaires" }, { FZ_PERMISSION_ASSEMBLE, "Assemblage des pages" },
+			};
+			xp_add(t, PL_KV, "Protection", t->info[INFO_ENCRYPTION]);
+			xp_add(t, PL_KV, "Mot de passe \xc3\xa0 l'ouverture", t->password ? "oui" : "non");
+			for (i = 0; i < (int)(sizeof perms / sizeof perms[0]); i++)
+				xp_add(t, PL_KV, perms[i].l, fz_has_permission(ctx, d, perms[i].p) ? "autoris\xc3\xa9" : "interdit");
+		}
+	}
+	fz_always(ctx) {
+		for (i = 0; i < sc.nfonts; i++) free(sc.fonts[i]);
+		free(sc.fonts);
+		free(sc.seen);
+		fz_drop_document(ctx, d);
+	}
+	fz_catch(ctx) {
+		xp_add(t, PL_KV, "Analyse", "interrompue (fichier inhabituel)");
+	}
 }
 
 /* lignes du panneau, refaites à chaque affichage (quelques dizaines, ou une par groupe de pages) */
@@ -3598,14 +3917,28 @@ static void props_build(void)
 	slash = NULL;
 	for (k = 0; T->path[k]; k++) if (T->path[k] == '/' || T->path[k] == '\\') slash = T->path + k;
 	if (slash) { snprintf(buf, sizeof buf, "%.*s", (int)(slash - T->path), T->path); pl_add(PL_KV, "Dossier", buf); }
-	if (T->file_size >= 0) { fmt_bytes(T->file_size, buf, sizeof buf); pl_add(PL_KV, "Taille", buf); }
+	if (T->file_size >= 0) {
+		fmt_bytes(T->file_size, buf, sizeof buf);
+		pl_add(PL_KV, "Taille", buf);
+		fmt_file_time(T->file_mtime, buf, sizeof buf);
+		if (buf[0]) pl_add(PL_KV, "Enregistr\xc3\xa9 le", buf);
+	}
 	snprintf(buf, sizeof buf, "%d", T->npages);
 	pl_add(PL_KV, "Pages", buf);
-	for (k = 0; k < NINFO; k++) {
+	for (k = INFO_TITLE, i = 0; k < NINFO; k++) {
 		if (!T->info[k]) continue;
+		if (!i++) pl_add(PL_HEAD, "Document", NULL);
 		if (k == INFO_CREATED || k == INFO_MODIFIED) fmt_pdf_date(T->info[k], buf, sizeof buf);
 		else snprintf(buf, sizeof buf, "%s", T->info[k]);
 		pl_add(PL_KV, labels[k], buf);
+	}
+	/* sections Technique et Sécurité (analysées à l'ouverture du panneau) */
+	for (k = 0; k < T->nxprops; k++) {
+		if (nplines == plines_cap) {
+			plines_cap = plines_cap ? plines_cap * 2 : 64;
+			plines = realloc(plines, plines_cap * sizeof *plines);
+		}
+		plines[nplines++] = T->xprops[k];
 	}
 	pl_add(PL_HEAD, "Dimensions des pages", NULL);
 	for (i = 0; i < T->npages;) {
@@ -3640,7 +3973,8 @@ static void props_copy(void)
 		if (plines[i].kind == PL_HEAD) len += sprintf(out + len, "\r\n%s\r\n", plines[i].label);
 		else {
 			char *tab = strchr(plines[i].value, '\t');
-			if (tab) len += sprintf(out + len, "%s : %.*s  (%s)\r\n", plines[i].label, (int)(tab - plines[i].value), plines[i].value, tab + 1);
+			if (!plines[i].label[0]) len += sprintf(out + len, "    %s\r\n", plines[i].value);
+			else if (tab) len += sprintf(out + len, "%s : %.*s  (%s)\r\n", plines[i].label, (int)(tab - plines[i].value), plines[i].value, tab + 1);
 			else len += sprintf(out + len, "%s : %s\r\n", plines[i].label, plines[i].value);
 		}
 	}
@@ -3652,6 +3986,7 @@ static void props_copy(void)
 static void props_toggle(void)
 {
 	show_props = !show_props && has_doc();
+	if (show_props) props_scan(T);
 	props_tab = T;
 	props_scroll = 0;
 	show_help = 0;
@@ -3748,7 +4083,9 @@ static void draw_props(void)
 						snprintf(tbuf, sizeof tbuf, "%.*s", (int)(tab - l->value), l->value);
 						draw_text(tbuf, px, 1, x0 + 2 * pad + w0, ly, cv);
 						draw_text(tab + 1, px, 1, x0 + 2 * pad + w0 + wd + pad, ly, cv);
-					} else
+					} else if (!l->label[0])   /* élément d'une liste (police, calque) */
+						draw_text(v, px, 0, x0 + 2 * pad + w0 + 10 * ui, ly, 0xffd6d9de);
+					else
 						draw_text(v, px, 1, x0 + 2 * pad + w0, ly, cv);
 				}
 			}
@@ -5258,10 +5595,9 @@ static void view_menu(void)
 	static const char *labels[] = {
 		"Une page", "Deux pages c\xc3\xb4te \xc3\xa0 c\xc3\xb4te\tD",
 		"Page de garde s\xc3\xa9par\xc3\xa9""e (en deux pages)\tMaj+D", NULL,
-		"D\xc3\xa9""filement continu\tC", "Page par page\tC", NULL,
-		"Propri\xc3\xa9t\xc3\xa9s du document\xe2\x80\xa6\tCtrl+D",
+		"D\xc3\xa9""filement continu\tC", "Page par page\tC",
 	};
-	int flags[8], m = has_doc() ? tab_view_mode(T) : view_default, r;
+	int flags[6], m = has_doc() ? tab_view_mode(T) : view_default, r;
 	BarLayout L;
 	bar_layout(&L);
 	flags[0] = (m & VIEW_TWO_UP) ? 0 : MENU_CHECKED;
@@ -5270,18 +5606,15 @@ static void view_menu(void)
 	flags[3] = MENU_SEPARATOR;
 	flags[4] = (m & VIEW_CONTINUOUS) ? MENU_CHECKED : 0;
 	flags[5] = (m & VIEW_CONTINUOUS) ? 0 : MENU_CHECKED;
-	flags[6] = MENU_SEPARATOR;
-	flags[7] = has_doc() ? 0 : MENU_DISABLED;
 	hover = HIT_NONE;
 	drag = DRAG_NONE;
-	r = platform_popup_menu(labels, flags, 8, (int)(L.vm_x0 + L.btn_w), bar_h);
+	r = platform_popup_menu(labels, flags, 6, (int)(L.vm_x0 + L.btn_w), bar_h);
 	switch (r) {
 	case 0: set_view_mode(m & ~VIEW_TWO_UP); break;
 	case 1: set_view_mode(m | VIEW_TWO_UP); break;
 	case 2: set_view_mode(m ^ VIEW_COVER); break;
 	case 4: set_view_mode(m | VIEW_CONTINUOUS); break;
 	case 5: set_view_mode(m & ~VIEW_CONTINUOUS); break;
-	case 7: if (!show_props) props_toggle(); break;
 	}
 	dirty = 1;
 }
@@ -5330,6 +5663,7 @@ void core_mouse_down(int btn, int x, int y, int mods)
 			else if (h == HIT_PLUS) new_home_tab();
 			else if (h == HIT_OPENWITH) open_with();
 			else if (h == HIT_VIEW) view_menu();
+			else if (h == HIT_PROPS) props_toggle();
 			else if (h == HIT_ROT_CCW) rotate(-90);
 			else if (h == HIT_ROT_CW) rotate(90);
 		}

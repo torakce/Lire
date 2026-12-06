@@ -66,7 +66,7 @@ Passer d'un onglet à l'autre est instantané : l'onglet mis en arrière-plan co
 | Défilement continu ↔ page par page | Bouton « Affichage », ou `C` |
 | Rotation horaire / antihoraire | Boutons ↻ / ↺ en haut à droite, `R` / `Maj+R`, ou `Ctrl+Maj++` / `Ctrl+Maj+-` |
 | Molette = zoom ↔ défilement | `M` (mémorisé) |
-| Propriétés du document (auteur, dates, logiciel d'origine…) et dimensions de chaque page | `Ctrl+D` ou bouton « Affichage » |
+| Propriétés du document (auteur, logiciel, polices, calques, sécurité…) et dimensions de chaque page | Bouton ⓘ en haut à droite, ou `Ctrl+D` |
 | Recharger le fichier (après un nouvel export) | `F5` |
 | Plein écran | `F11` |
 | Aide | `F1` ou `H` |
@@ -97,12 +97,19 @@ La barre de défilement de droite est saisissable et bien visible, même sur un 
 curseur clair qui s'éclaircit au survol, et un repère par page sur la piste. Survoler la piste indique la page
 à laquelle on arriverait (« Page 17 / 32 ») ; en faisant glisser le curseur, le numéro de page s'affiche aussi.
 
-Propriétés (`Ctrl+D`) : nom, dossier et taille du fichier, nombre de pages, version PDF, protection, puis les
-informations enregistrées dans le PDF (titre, auteur, sujet, mots-clés, logiciel d'origine, dates de création et
-de modification) et les **dimensions de chaque page** en mm, avec le format reconnu (A4…4A0, formats allongés des
+Propriétés (bouton ⓘ ou `Ctrl+D`) :
+- **Fichier** : nom, dossier, taille, date d'enregistrement, nombre de pages ;
+- **Document** : titre, auteur, sujet, mots-clés, logiciel d'origine, producteur, dates de création et de modification ;
+- **Technique** : version PDF, norme (PDF/A, PDF/X), langue, affichage web rapide, document balisé, fichier réparé,
+  pages tournées dans le fichier, nombre d'annotations, de signets, de champs de formulaire, de signatures, de pièces
+  jointes et d'images, **liste des calques** et **liste des polices** (non incorporées signalées ; « aucune » veut dire
+  que les textes ont été vectorisés à l'export) ;
+- **Sécurité** : chiffrement, mot de passe, droits (impression, copie, modification…) ;
+- **Dimensions de chaque page** en mm, avec le format reconnu (A4…4A0, formats allongés des
 plans comme A3×3 ou A1×4, Letter, ANSI…) et l'orientation. Les pages consécutives de même taille sont regroupées
 (« Pages 2–12 : 1189 × 841 mm, A0 paysage ») ; le groupe de la page affichée est surligné. `Ctrl+C` copie le tout.
-Ces informations sont lues une fois à l'ouverture : aucun coût à l'affichage.
+La partie Technique est analysée à la première ouverture du panneau, avec une instance du fichier à part
+(les rendus en cours ne sont pas gênés), et limitée à 1,5 s : rien n'est ajouté au temps d'ouverture.
 La rotation s'applique à tout le document de l'onglet ; l'angle courant est rappelé dans la barre d'état.
 Les PDF protégés par mot de passe sont pris en charge.
 
