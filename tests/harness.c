@@ -337,6 +337,43 @@ int main(int argc, char **argv)
 		printf("textures restantes : %ld octets\n", soft_tex_bytes);
 		return 0;
 	}
+	if (argc > 4 && !strcmp(argv[4], "proprietes")) {
+		/* barres de défilement (survol, glissement) et panneau « Propriétés du document » */
+		core_open(file);
+		pump("ouverture", 120);
+		core_char('l');
+		pump("pleine largeur", 120);
+		core_mouse_move(W / 2, H / 2, 0);
+		save("p01_barre.png");
+		core_mouse_move(W - 6, 34 + 600, 0);
+		save("p02_survol_piste.png");
+		core_mouse_move(W - 6, 34 + 10, 0);
+		save("p03_survol_curseur.png");
+		core_mouse_down(BTN_LEFT, W - 6, 34 + 10, 0);
+		core_mouse_move(W - 6, 34 + 400, 0);
+		pump("glissement du curseur", 120);
+		save("p04_glissement.png");
+		core_mouse_up(BTN_LEFT, W - 6, 34 + 400, 0);
+		core_mouse_move(W - 6 - 34 * 4 + 17, 17, 0);   /* bouton « propriétés » (i) */
+		save("p05a_bouton.png");
+		core_mouse_down(BTN_LEFT, W - 6 - 34 * 4 + 17, 17, 0);
+		core_mouse_up(BTN_LEFT, W - 6 - 34 * 4 + 17, 17, 0);
+		core_mouse_move(W / 2, H / 2, 0);
+		save("p05_proprietes.png");
+		core_key('C', LMOD_CTRL);
+		printf("--- presse-papiers ---\n%s--- fin ---\n", last_clipboard);
+		core_wheel(-1, 0, W / 2, H / 2, 0);
+		save("p06_proprietes_defile.png");
+		core_resize(900, 520);
+		core_key(K_HOME, 0);
+		save("p07_proprietes_petite.png");
+		core_key(K_END, 0);
+		save("p08_proprietes_petite_fin.png");
+		core_key(K_ESC, 0);
+		save("p09_ferme.png");
+		core_shutdown();
+		return 0;
+	}
 	if (argc > 4 && !strcmp(argv[4], "recherche")) {
 		/* Ctrl+F : saisie incrémentale, comptage sur tout le document, Entrée / Maj+Entrée / F3, Échap */
 		extern char paste_buf[256];
