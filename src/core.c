@@ -120,6 +120,15 @@ typedef struct {
 
 typedef struct { int first, n; double top, h; } Row;
 
+/* propriétés du document (Ctrl+D) : clés MuPDF et libellés, dans l'ordre d'affichage */
+enum { INFO_FORMAT, INFO_ENCRYPTION, INFO_TITLE, INFO_AUTHOR, INFO_SUBJECT, INFO_KEYWORDS,
+	INFO_CREATOR, INFO_PRODUCER, INFO_CREATED, INFO_MODIFIED, NINFO };
+static const char *const info_keys[NINFO] = {
+	FZ_META_FORMAT, FZ_META_ENCRYPTION, FZ_META_INFO_TITLE, FZ_META_INFO_AUTHOR, FZ_META_INFO_SUBJECT,
+	FZ_META_INFO_KEYWORDS, FZ_META_INFO_CREATOR, FZ_META_INFO_PRODUCER, FZ_META_INFO_CREATIONDATE,
+	FZ_META_INFO_MODIFICATIONDATE,
+};
+
 struct Tab {
 	fz_document *doc;                  /* utilisé par le thread principal et le chargeur 0 */
 	fz_document *ldoc[MAX_LOADERS];    /* instances supplémentaires pour les autres chargeurs */
@@ -154,6 +163,8 @@ struct Tab {
 	int label_w, label_px;
 	int thumb_want;                    /* miniature de la page 1 à faire dès que sa display list est prête */
 	int home;                          /* onglet « Accueil » (fichiers récents), sans document */
+	char *info[NINFO];                 /* propriétés du document (lues à l'ouverture), NULL si absentes */
+	long long file_size;
 };
 
 /* Miniature pour l'historique : une copie de la display list de la page 1, rendue par un
@@ -206,7 +217,7 @@ static int ensure_tab_visible;
 static int win_w = 800, win_h = 600, bar_h = 34;
 static int vw = 800, vh = 566;
 static float dpi = 96, ui = 1;
-static int gap = 10, sbw = 12;
+static int gap = 10, sbw = 14;
 static int view_dirty, need_schedule, dirty = 1;
 static int wheel_zoom;
 static int view_default = VIEW_CONTINUOUS;   /* mode d'affichage des prochains fichiers ouverts */
@@ -225,9 +236,15 @@ static double drag_off;
 static int input_mode;
 static char input_buf[256];
 static int show_help;
+static int show_props;              /* panneau « Propriétés du document » (Ctrl+D) */
+static Tab *props_tab;
+static double props_scroll;
 static char toast[300];
 static double toast_until;
 static int hover = HIT_NONE;
+enum { SBH_NONE, SBH_VTHUMB, SBH_VTRACK, SBH_HTHUMB, SBH_HTRACK };
+static int sb_hover;               /* survol des barres de défilement : SBH_* */
+static int sb_hover_y;             /* position du curseur sur la barre verticale (infobulle de page) */
 static double hover_since;
 
 static void history_thumb_ready(const char *path, fz_buffer *png, int w, int h);   /* page d'accueil (plus bas) */
@@ -1299,6 +1316,32 @@ static void flush_jobs(Tab *t)
 }
 
 /* Libère le document d'un onglet (threads arrêtés au préalable par quiesce). */
+static void free_info(Tab *t)
+{
+	int k;
+	for (k = 0; k < NINFO; k++) { free(t->info[k]); t->info[k] = NULL; }
+}
+
+/* Propriétés du document, lues une fois à l'ouverture (fil principal : t->doc est libre à ce moment) */
+static void read_info(Tab *t)
+{
+	char buf[1024];
+	int k;
+	long long mt;
+	free_info(t);
+	for (k = 0; k < NINFO; k++) {
+		int n = -1;
+		fz_try(ctx) n = fz_lookup_metadata(ctx, t->doc, info_keys[k], buf, sizeof buf);
+		fz_catch(ctx) n = -1;
+		if (n > 0 && buf[0]) {
+			char *q = buf + strlen(buf);
+			while (q > buf && (unsigned char)q[-1] <= ' ') *--q = 0;   /* espaces de fin */
+			if (buf[0] && !(k == INFO_ENCRYPTION && !strcmp(buf, "None"))) t->info[k] = strdup(buf);
+		}
+	}
+	if (!platform_file_info(t->path, &t->file_size, &mt)) t->file_size = -1;
+}
+
 static void tab_clear(Tab *t)
 {
 	int i;
@@ -1332,6 +1375,7 @@ static void tab_clear(Tab *t)
 		t->password = NULL;
 	}
 	t->need_password = 0;
+	free_info(t);
 }
 
 static void tab_free(Tab *t)
@@ -3210,7 +3254,7 @@ static int vbar(float *x0, float *y0, float *x1, float *y1, float *t0, float *t1
 	*x0 = (float)(vw - sbw); *x1 = (float)vw;
 	*y0 = 0; *y1 = (float)(vh - (T->cw > vw ? sbw : 0));
 	len = *y1 - *y0;
-	th = fmaxf(len * (float)(vh / T->ch), 28 * ui);
+	th = fmaxf(len * (float)(vh / T->ch), 40 * ui);
 	*t0 = *y0 + (float)(T->sy / (T->ch - vh)) * (len - th);
 	*t1 = *t0 + th;
 	return 1;
@@ -3223,7 +3267,7 @@ static int hbar(float *x0, float *y0, float *x1, float *y1, float *t0, float *t1
 	*y0 = (float)(vh - sbw); *y1 = (float)vh;
 	*x0 = 0; *x1 = (float)(vw - (T->ch > vh ? sbw : 0));
 	len = *x1 - *x0;
-	th = fmaxf(len * (float)(vw / T->cw), 28 * ui);
+	th = fmaxf(len * (float)(vw / T->cw), 40 * ui);
 	*t0 = *x0 + (float)(T->sx / (T->cw - vw)) * (len - th);
 	*t1 = *t0 + th;
 	return 1;
@@ -3403,6 +3447,7 @@ static const char *help_lines[][2] = {
 	{ "Molette = zoom ou d\xc3\xa9""filement", "M" },
 	{ "Recharger le fichier", "F5" },
 	{ "Plein \xc3\xa9""cran", "F11" },
+	{ "Propri\xc3\xa9t\xc3\xa9s du document (dimensions des pages)", "Ctrl+D" },
 	{ "Quitter", "Ctrl+Q" },
 };
 
@@ -3437,6 +3482,288 @@ static void draw_help(void)
 		draw_text(help_lines[i][1], px, 1, x0 + 2 * pad + w0, y, 0xffffffff);
 	}
 	draw_text(memline, px - 1, 0, x0 + pad, y0 + pad + title * 2 + n * lh + lh * 0.35f, 0xff8a9099);
+}
+
+
+/* ---------- propriétés du document (Ctrl+D) ---------- */
+
+/* nom de format normalisé d'une page (dimensions en mm, dans n'importe quel sens) : ISO A,
+   formats allongés ISO 5457 des plans (A3×3…), formats US ; NULL si aucun ne correspond */
+static const char *paper_name(double w, double h)
+{
+	static const struct { const char *n; double a, b; } f[] = {
+		{ "A6", 105, 148 }, { "A5", 148, 210 }, { "A4", 210, 297 }, { "A3", 297, 420 },
+		{ "A2", 420, 594 }, { "A1", 594, 841 }, { "A0", 841, 1189 }, { "2A0", 1189, 1682 },
+		{ "4A0", 1682, 2378 },
+		{ "A4\xc3\x97""3", 297, 630 }, { "A4\xc3\x97""4", 297, 841 }, { "A4\xc3\x97""5", 297, 1051 },
+		{ "A3\xc3\x97""3", 420, 891 }, { "A3\xc3\x97""4", 420, 1189 },
+		{ "A2\xc3\x97""3", 594, 1261 }, { "A2\xc3\x97""4", 594, 1682 }, { "A2\xc3\x97""5", 594, 2102 },
+		{ "A1\xc3\x97""3", 841, 1783 }, { "A1\xc3\x97""4", 841, 2378 }, { "A0\xc3\x97""3", 1189, 2523 },
+		{ "Letter", 215.9, 279.4 }, { "Legal", 215.9, 355.6 }, { "Tabloid", 279.4, 431.8 },
+		{ "ANSI C", 431.8, 558.8 }, { "ANSI D", 558.8, 863.6 }, { "ANSI E", 863.6, 1117.6 },
+	};
+	double a = fmin(w, h), b = fmax(w, h);
+	int i;
+	for (i = 0; i < (int)(sizeof f / sizeof f[0]); i++) {
+		double tol = fmax(2.0, f[i].b * 0.005);
+		if (fabs(a - f[i].a) <= tol && fabs(b - f[i].b) <= tol) return f[i].n;
+	}
+	return NULL;
+}
+
+/* nombre en mm, à la française : « 841 », « 215,9 » */
+static void fmt_mm(double v, char *buf, size_t n)
+{
+	double r = floor(v * 10 + 0.5) / 10;
+	if (fabs(r - floor(r + 0.5)) < 0.05) snprintf(buf, n, "%.0f", r);
+	else { snprintf(buf, n, "%.1f", r); if (strchr(buf, '.')) *strchr(buf, '.') = ','; }
+}
+
+/* « 841 × 1189 mm   A0 paysage » */
+static void page_size_text(const Page *p, char *buf, size_t n)
+{
+	double w = (p->bounds.x1 - p->bounds.x0) * 25.4 / 72, h = (p->bounds.y1 - p->bounds.y0) * 25.4 / 72;
+	char a[24], b[24];
+	const char *name = paper_name(w, h);
+	const char *orient = fabs(w - h) < 1 ? "" : w > h ? " paysage" : " portrait";
+	fmt_mm(w, a, sizeof a);
+	fmt_mm(h, b, sizeof b);
+	/* tabulation : colonne du nom de format dans le panneau */
+	if (name) snprintf(buf, n, "%s \xc3\x97 %s mm\t%s%s", a, b, name, orient);
+	else snprintf(buf, n, "%s \xc3\x97 %s mm\t%s", a, b, orient[0] ? orient + 1 : "");
+}
+
+/* « 21 Mai 2024 » serait plus joli, mais un format numérique se relit et se copie mieux */
+static void fmt_pdf_date(const char *d, char *buf, size_t n)
+{
+	int Y, M, D, h = 0, m = 0, sec = 0;
+	if (!strncmp(d, "D:", 2)) d += 2;
+	if (sscanf(d, "%4d%2d%2d%2d%2d%2d", &Y, &M, &D, &h, &m, &sec) >= 3 && M >= 1 && M <= 12 && D >= 1 && D <= 31)
+		snprintf(buf, n, "%02d/%02d/%04d  %02d:%02d", D, M, Y, h, m);
+	else
+		snprintf(buf, n, "%s", d);
+}
+
+static void fmt_bytes(long long v, char *buf, size_t n)
+{
+	char num[40], grp[60];
+	int len, i, j = 0;
+	if (v < 1024 * 1024) snprintf(num, sizeof num, "%.0f Ko", v / 1024.0);
+	else if (v < 1024LL * 1024 * 1024) snprintf(num, sizeof num, "%.1f Mo", v / 1048576.0);
+	else snprintf(num, sizeof num, "%.2f Go", v / 1073741824.0);
+	if (strchr(num, '.')) *strchr(num, '.') = ',';
+	snprintf(grp, sizeof grp, "%lld", v);
+	len = (int)strlen(grp);
+	{
+		char g[80];
+		for (i = 0; i < len; i++) {
+			if (i && (len - i) % 3 == 0) g[j++] = ' ';
+			g[j++] = grp[i];
+		}
+		g[j] = 0;
+		snprintf(buf, n, "%s  (%s octets)", num, g);
+	}
+}
+
+enum { PL_KV, PL_HEAD, PL_SIZE, PL_SIZE_CUR };
+typedef struct { char label[64]; char value[700]; int kind; } PropLine;
+static PropLine *plines;
+static int nplines, plines_cap;
+
+static void pl_add(int kind, const char *label, const char *value)
+{
+	PropLine *l;
+	if (nplines == plines_cap) {
+		plines_cap = plines_cap ? plines_cap * 2 : 64;
+		plines = realloc(plines, plines_cap * sizeof *plines);
+	}
+	l = &plines[nplines++];
+	l->kind = kind;
+	snprintf(l->label, sizeof l->label, "%s", label);
+	snprintf(l->value, sizeof l->value, "%s", value ? value : "");
+}
+
+/* lignes du panneau, refaites à chaque affichage (quelques dizaines, ou une par groupe de pages) */
+static void props_build(void)
+{
+	static const char *labels[NINFO] = {
+		"Format", "Protection", "Titre", "Auteur", "Sujet", "Mots-cl\xc3\xa9s",
+		"Application", "Producteur PDF", "Cr\xc3\xa9\xc3\xa9 le", "Modifi\xc3\xa9 le",
+	};
+	char buf[700];
+	const char *slash;
+	int k, i, cur = current_page();
+	nplines = 0;
+	pl_add(PL_KV, "Fichier", T->name);
+	slash = NULL;
+	for (k = 0; T->path[k]; k++) if (T->path[k] == '/' || T->path[k] == '\\') slash = T->path + k;
+	if (slash) { snprintf(buf, sizeof buf, "%.*s", (int)(slash - T->path), T->path); pl_add(PL_KV, "Dossier", buf); }
+	if (T->file_size >= 0) { fmt_bytes(T->file_size, buf, sizeof buf); pl_add(PL_KV, "Taille", buf); }
+	snprintf(buf, sizeof buf, "%d", T->npages);
+	pl_add(PL_KV, "Pages", buf);
+	for (k = 0; k < NINFO; k++) {
+		if (!T->info[k]) continue;
+		if (k == INFO_CREATED || k == INFO_MODIFIED) fmt_pdf_date(T->info[k], buf, sizeof buf);
+		else snprintf(buf, sizeof buf, "%s", T->info[k]);
+		pl_add(PL_KV, labels[k], buf);
+	}
+	pl_add(PL_HEAD, "Dimensions des pages", NULL);
+	for (i = 0; i < T->npages;) {
+		int j = i + 1;
+		fz_rect a = T->pages[i].bounds;
+		char lab[64];
+		while (j < T->npages) {
+			fz_rect b = T->pages[j].bounds;
+			if (fabsf((a.x1 - a.x0) - (b.x1 - b.x0)) > 0.5f || fabsf((a.y1 - a.y0) - (b.y1 - b.y0)) > 0.5f) break;
+			j++;
+		}
+		if (j - i == 1) snprintf(lab, sizeof lab, "Page %d", i + 1);
+		else if (i == 0 && j == T->npages) snprintf(lab, sizeof lab, "Toutes (%d)", T->npages);
+		else snprintf(lab, sizeof lab, "Pages %d\xe2\x80\x93%d", i + 1, j);
+		page_size_text(&T->pages[i], buf, sizeof buf);
+		pl_add(cur >= i && cur < j && T->npages > 1 ? PL_SIZE_CUR : PL_SIZE, lab, buf);
+		i = j;
+	}
+}
+
+static void props_copy(void)
+{
+	size_t cap = 4096, len = 0;
+	char *out = malloc(cap);
+	int i;
+	if (!out) return;
+	props_build();
+	out[0] = 0;
+	for (i = 0; i < nplines; i++) {
+		size_t need = strlen(plines[i].label) + strlen(plines[i].value) + 8;
+		if (len + need >= cap) { cap = (cap + need) * 2; out = realloc(out, cap); }
+		if (plines[i].kind == PL_HEAD) len += sprintf(out + len, "\r\n%s\r\n", plines[i].label);
+		else {
+			char *tab = strchr(plines[i].value, '\t');
+			if (tab) len += sprintf(out + len, "%s : %.*s  (%s)\r\n", plines[i].label, (int)(tab - plines[i].value), plines[i].value, tab + 1);
+			else len += sprintf(out + len, "%s : %s\r\n", plines[i].label, plines[i].value);
+		}
+	}
+	platform_set_clipboard(out);
+	free(out);
+	set_toast("Propri\xc3\xa9t\xc3\xa9s copi\xc3\xa9""es");
+}
+
+static void props_toggle(void)
+{
+	show_props = !show_props && has_doc();
+	props_tab = T;
+	props_scroll = 0;
+	show_help = 0;
+	dirty = 1;
+}
+
+/* texte raccourci à maxw pixels : coupé à la fin, ou au milieu (chemins) */
+static const char *fit_text(const char *s, int px, int bold, float maxw, int middle, char *buf, size_t n)
+{
+	size_t len = strlen(s), a, b;
+	if (text_measure(s, px, bold) <= maxw) return s;
+	if (!middle) {
+		for (a = len; a > 0; a--) {
+			if ((s[a] & 0xc0) == 0x80) continue;
+			snprintf(buf, n, "%.*s\xe2\x80\xa6", (int)a, s);
+			if (text_measure(buf, px, bold) <= maxw) return buf;
+		}
+		return "\xe2\x80\xa6";
+	}
+	for (a = len / 2, b = len / 2; a > 0 && b < len;) {
+		do a--; while (a > 0 && (s[a] & 0xc0) == 0x80);
+		do b++; while (b < len && (s[b] & 0xc0) == 0x80);
+		snprintf(buf, n, "%.*s\xe2\x80\xa6%s", (int)a, s, s + b);
+		if (text_measure(buf, px, bold) <= maxw) return buf;
+	}
+	return "\xe2\x80\xa6";
+}
+
+static void draw_props(void)
+{
+	int px = (int)(14 * ui), lh = (int)(px * 1.7f), pad = (int)(20 * ui), title = (int)(18 * ui);
+	int i, w0 = 0, vis, first, nhead;
+	float w1 = 0, wd = 0, wf = 0, maxv, x0, y0, w, h, y, top;
+	char tbuf[800], hint[120];
+	if (!has_doc() || props_tab != T) { show_props = 0; return; }
+	props_build();
+	for (i = 0; i < nplines; i++) {
+		if (plines[i].kind == PL_HEAD) continue;
+		int a = text_width(plines[i].label, px, 0);
+		char *tab = strchr(plines[i].value, '\t');
+		if (a > w0) w0 = a;
+		if (tab) {   /* dimensions | format : deux colonnes */
+			float d, f;
+			*tab = 0;
+			d = text_measure(plines[i].value, px, 1);
+			f = text_measure(tab + 1, px, 1);
+			*tab = '\t';
+			if (d > wd) wd = d;
+			if (f > wf) wf = f;
+		} else {
+			float b = text_measure(plines[i].value, px, 1);
+			if (b > w1) w1 = b;
+		}
+	}
+	if (wd + pad + wf > w1) w1 = wd + pad + wf;
+	maxv = fmaxf(160 * ui, fminf(vw - 4 * pad - w0 - 40 * ui, 760 * ui));
+	if (w1 > maxv) w1 = maxv;
+	w = fmaxf(w0 + w1 + 3 * pad, 380 * ui);
+	/* lignes visibles : le panneau tient dans la vue, le reste défile (molette, flèches) */
+	nhead = 0;
+	for (i = 0; i < nplines; i++) nhead += plines[i].kind == PL_HEAD;
+	top = (float)(pad + title * 2);
+	vis = (int)((vh - 16 * ui - top - pad - lh * 1.2f) / lh);
+	if (vis < 3) vis = 3;
+	if (vis > nplines + nhead) vis = nplines + nhead;
+	props_scroll = clampd(props_scroll, 0, fmax(0, nplines + nhead - vis));
+	first = (int)props_scroll;
+	h = top + vis * lh + pad + lh * 1.2f;
+	x0 = floorf((vw - w) / 2);
+	y0 = fmaxf(8 * ui, floorf((vh - h) / 2));
+	gfx_rect(0, 0, (float)vw, (float)vh, 0x60000000);
+	gfx_rect(x0, y0, x0 + w, y0 + h, 0xff202226);
+	gfx_rect(x0, y0, x0 + w, y0 + 2 * ui, 0xff4a90d9);
+	draw_text("Propri\xc3\xa9t\xc3\xa9s du document", title, 1, x0 + pad, y0 + pad * 0.8f, 0xffffffff);
+	/* une ligne vide avant chaque intertitre */
+	{
+		int slot = 0;
+		y = y0 + top;
+		for (i = 0; i < nplines && slot < first + vis; i++) {
+			PropLine *l = &plines[i];
+			if (l->kind == PL_HEAD) slot++;   /* ligne vide */
+			if (slot >= first && slot < first + vis) {
+				float ly = y + (slot - first) * lh;
+				if (l->kind == PL_HEAD)
+					draw_text(l->label, px, 1, x0 + pad, ly, 0xff8fb8e8);
+				else {
+					unsigned cv = l->kind == PL_SIZE_CUR ? 0xffffd27a : 0xffffffff;
+					const char *v = fit_text(l->value, px, 1, w - w0 - 3 * pad, !strcmp(l->label, "Dossier"), tbuf, sizeof tbuf);
+					if (l->kind == PL_SIZE_CUR)
+						gfx_rect(x0 + pad / 2, ly - 3 * ui, x0 + w - pad / 2, ly + lh - 5 * ui, 0xff2e3138);
+					draw_text(l->label, px, 0, x0 + pad, ly, 0xffc9ccd1);
+					if (strchr(l->value, '\t')) {
+						char *tab = strchr(l->value, '\t');
+						snprintf(tbuf, sizeof tbuf, "%.*s", (int)(tab - l->value), l->value);
+						draw_text(tbuf, px, 1, x0 + 2 * pad + w0, ly, cv);
+						draw_text(tab + 1, px, 1, x0 + 2 * pad + w0 + wd + pad, ly, cv);
+					} else
+						draw_text(v, px, 1, x0 + 2 * pad + w0, ly, cv);
+				}
+			}
+			slot++;
+		}
+	}
+	if (nplines + nhead > vis) {   /* indicateur de défilement */
+		float th = fmaxf(vis * lh * (float)vis / (nplines + nhead), 20 * ui);
+		float t0 = y0 + top + (float)(props_scroll / (nplines + nhead - vis)) * (vis * lh - th);
+		gfx_rect(x0 + w - 7 * ui, y0 + top, x0 + w - 4 * ui, y0 + top + vis * lh, 0xff33363c);
+		gfx_rect(x0 + w - 7 * ui, t0, x0 + w - 4 * ui, t0 + th, 0xff9aa0a8);
+	}
+	snprintf(hint, sizeof hint, "Ctrl+C : copier    \xc2\xb7    \xc3\x89""chap : fermer%s",
+			nplines + nhead > vis ? "    \xc2\xb7    molette : faire d\xc3\xa9""filer" : "");
+	draw_text(hint, px - 1, 0, x0 + pad, y0 + h - pad * 0.5f - lh, 0xff8a9099);
 }
 
 /* trait épais quelconque (icônes vectorielles simples) */
@@ -4148,6 +4475,70 @@ int core_home_thumb(int i, int *w, int *h)
 
 const char *core_home_path(int i) { return i >= 0 && i < nrecent ? recents[i].path : NULL; }
 
+/* Barres de défilement : piste opaque (lisible sur un plan blanc comme sur le fond sombre),
+   curseur clair qui s'éclaircit au survol et pendant le glissement, repères de début de page
+   sur la piste verticale, et bulle « Page n / N » au survol ou pendant le glissement. */
+#define SBC_TRACK       0xff2b2d31
+#define SBC_EDGE        0xff1a1b1e
+#define SBC_TICK        0xff5a5f67
+#define SBC_THUMB       0xff9aa0a8
+#define SBC_THUMB_HOVER 0xffc4c9d0
+#define SBC_THUMB_DRAG  0xffe8ebef
+
+static void page_bubble(const char *s, float right, float cy)
+{
+	int px = (int)(15 * ui), pad = (int)(9 * ui);
+	TextTex *tt = text_get(s, px, 1);
+	float h = tt->h + pad, y0 = cy - h / 2, x1 = right - 8 * ui, x0 = x1 - tt->w - 2 * pad;
+	if (y0 < 4 * ui) y0 = 4 * ui;
+	if (y0 + h > vh - 4 * ui) y0 = vh - 4 * ui - h;
+	gfx_rect(x0, y0, x1, y0 + h, 0xf0202226);
+	gfx_rect(x1 - 3 * ui, y0, x1, y0 + h, 0xff4a90d9);
+	draw_text(s, px, 1, x0 + pad, y0 + pad / 2.0f, 0xffffffff);
+}
+
+/* libellé de la rangée r : « 12 » ou « 12–13 » en deux pages */
+static void row_label(int r, char *buf, size_t n)
+{
+	Row *row = &T->rows[r];
+	if (row->n == 2) snprintf(buf, n, "%d\xe2\x80\x93%d", row->first + 1, row->first + 2);
+	else snprintf(buf, n, "%d", row->first + 1);
+}
+
+static void draw_vbar(float a, float b, float c, float d, float t0, float t1)
+{
+	char buf[80], pg[32];
+	float len = d - b;
+	gfx_rect(a, b, c, d, SBC_TRACK);
+	gfx_rect(a, b, a + 1, d, SBC_EDGE);
+	/* repères de début de page (défilement continu), s'ils restent espacés */
+	if (T->continuous && T->nrows > 1 && len * T->rows[1].top / T->ch >= 5 * ui) {
+		int r;
+		float last = -1e9f;
+		for (r = 1; r < T->nrows; r++) {
+			float y = b + (float)(T->rows[r].top - gap / 2.0) / (float)T->ch * len;
+			if (y - last < 4 * ui) continue;
+			gfx_rect(a + 4 * ui, floorf(y), c - 4 * ui, floorf(y) + fmaxf(1, floorf(ui)), SBC_TICK);
+			last = y;
+		}
+	}
+	gfx_rect(a + 3 * ui, t0 + 2 * ui, c - 3 * ui, t1 - 2 * ui,
+			drag == DRAG_VBAR ? SBC_THUMB_DRAG : sb_hover == SBH_VTHUMB ? SBC_THUMB_HOVER : SBC_THUMB);
+	if (T->npages <= 1) return;
+	if (drag == DRAG_VBAR) {
+		row_label(T->pages[current_page()].row, pg, sizeof pg);
+		snprintf(buf, sizeof buf, "Page %s / %d", pg, T->npages);
+		page_bubble(buf, a, (t0 + t1) / 2);
+	} else if (drag == DRAG_NONE && sb_hover == SBH_VTRACK && T->continuous) {
+		/* page sur laquelle un glissement du curseur jusqu'ici amènerait */
+		double f = clampd((sb_hover_y - b - (t1 - t0) / 2) / fmax(len - (t1 - t0), 1), 0, 1);
+		double sy = f * (T->ch - vh);
+		row_label(row_at_y(sy + vh / 2.0), pg, sizeof pg);
+		snprintf(buf, sizeof buf, "Page %s / %d", pg, T->npages);
+		page_bubble(buf, a, (float)sb_hover_y);
+	}
+}
+
 static void draw_overlays(void)
 {
 	char buf[300];
@@ -4178,21 +4569,15 @@ static void draw_overlays(void)
 		gfx_rect(x1 - 1, y0, x1, y1, 0xff4a90d9);
 	}
 
-	if (vbar(&a, &b, &c, &d, &t0, &t1)) {
-		gfx_rect(a, b, c, d, 0x40000000);
-		gfx_rect(a + 3 * ui, t0 + 2, c - 3 * ui, t1 - 2, drag == DRAG_VBAR ? 0xe0d0d4da : 0xa0a0a6ae);
-		if (drag == DRAG_VBAR && T->npages > 1) {
-			int w;
-			snprintf(buf, sizeof buf, "Page %d / %d", current_page() + 1, T->npages);
-			w = text_width(buf, px + 2, 1);
-			gfx_rect(a - w - 26 * ui, (t0 + t1) / 2 - px, a - 8 * ui, (t0 + t1) / 2 + px + 4 * ui, 0xe0202226);
-			draw_text(buf, px + 2, 1, a - w - 17 * ui, (t0 + t1) / 2 - px * 0.75f, 0xffffffff);
-		}
-	}
+	if (vbar(&a, &b, &c, &d, &t0, &t1)) draw_vbar(a, b, c, d, t0, t1);
 	if (hbar(&a, &b, &c, &d, &t0, &t1)) {
-		gfx_rect(a, b, c, d, 0x40000000);
-		gfx_rect(t0 + 2, b + 3 * ui, t1 - 2, d - 3 * ui, drag == DRAG_HBAR ? 0xe0d0d4da : 0xa0a0a6ae);
+		gfx_rect(a, b, c, d, SBC_TRACK);
+		gfx_rect(a, b, c, b + 1, SBC_EDGE);
+		gfx_rect(t0 + 2 * ui, b + 3 * ui, t1 - 2 * ui, d - 3 * ui,
+				drag == DRAG_HBAR ? SBC_THUMB_DRAG : sb_hover == SBH_HTHUMB ? SBC_THUMB_HOVER : SBC_THUMB);
 	}
+	if (vbar(&a, &b, &c, &d, &t0, &t1) && hbar(&a, &b, &c, &d, &t0, &t1))
+		gfx_rect((float)(vw - sbw), (float)(vh - sbw), (float)vw, (float)vh, SBC_TRACK);   /* coin */
 
 	if (has_doc()) {
 		int w, pad = (int)(8 * ui), right = vw - (T->ch > vh ? sbw : 0) - (int)(10 * ui);
@@ -4216,6 +4601,8 @@ static void draw_overlays(void)
 		gfx_rect((float)(right - w - 2 * pad), (float)(bottom - st->h - pad), (float)right, (float)bottom, 0xc0202226);
 		draw_text(buf, px, 0, (float)(right - w - pad), (float)(bottom - st->h - pad / 2), 0xffe6e8eb);
 	}
+
+	if (show_props) draw_props();
 
 	if (toast[0] && t < toast_until) {
 		int big = (int)(15 * ui), pad = (int)(11 * ui);
@@ -4574,6 +4961,7 @@ static int finish_open(void)
 	t->synced_vw = vw;
 	t->synced_vh = vh;
 	t->synced_dpi = dpi;
+	read_info(t);
 	update_title();
 	history_touch(t);
 	view_dirty = need_schedule = dirty = 1;
@@ -4870,9 +5258,10 @@ static void view_menu(void)
 	static const char *labels[] = {
 		"Une page", "Deux pages c\xc3\xb4te \xc3\xa0 c\xc3\xb4te\tD",
 		"Page de garde s\xc3\xa9par\xc3\xa9""e (en deux pages)\tMaj+D", NULL,
-		"D\xc3\xa9""filement continu\tC", "Page par page\tC",
+		"D\xc3\xa9""filement continu\tC", "Page par page\tC", NULL,
+		"Propri\xc3\xa9t\xc3\xa9s du document\xe2\x80\xa6\tCtrl+D",
 	};
-	int flags[6], m = has_doc() ? tab_view_mode(T) : view_default, r;
+	int flags[8], m = has_doc() ? tab_view_mode(T) : view_default, r;
 	BarLayout L;
 	bar_layout(&L);
 	flags[0] = (m & VIEW_TWO_UP) ? 0 : MENU_CHECKED;
@@ -4881,15 +5270,18 @@ static void view_menu(void)
 	flags[3] = MENU_SEPARATOR;
 	flags[4] = (m & VIEW_CONTINUOUS) ? MENU_CHECKED : 0;
 	flags[5] = (m & VIEW_CONTINUOUS) ? 0 : MENU_CHECKED;
+	flags[6] = MENU_SEPARATOR;
+	flags[7] = has_doc() ? 0 : MENU_DISABLED;
 	hover = HIT_NONE;
 	drag = DRAG_NONE;
-	r = platform_popup_menu(labels, flags, 6, (int)(L.vm_x0 + L.btn_w), bar_h);
+	r = platform_popup_menu(labels, flags, 8, (int)(L.vm_x0 + L.btn_w), bar_h);
 	switch (r) {
 	case 0: set_view_mode(m & ~VIEW_TWO_UP); break;
 	case 1: set_view_mode(m | VIEW_TWO_UP); break;
 	case 2: set_view_mode(m ^ VIEW_COVER); break;
 	case 4: set_view_mode(m | VIEW_CONTINUOUS); break;
 	case 5: set_view_mode(m & ~VIEW_CONTINUOUS); break;
+	case 7: if (!show_props) props_toggle(); break;
 	}
 	dirty = 1;
 }
@@ -4919,6 +5311,7 @@ void core_mouse_leave(void)
 {
 	if (hover != HIT_NONE) { hover = HIT_NONE; dirty = 1; }
 	if (home_hover != HH_NONE) { home_hover = HH_NONE; dirty = 1; }
+	if (sb_hover != SBH_NONE) { sb_hover = SBH_NONE; dirty = 1; }
 }
 
 void core_mouse_down(int btn, int x, int y, int mods)
@@ -4926,6 +5319,7 @@ void core_mouse_down(int btn, int x, int y, int mods)
 	float a, b, c, d, t0, t1;
 	dirty = 1;
 	if (show_help) { show_help = 0; return; }
+	if (show_props) { show_props = 0; return; }
 	if (y < bar_h) {
 		int h = bar_hit(x, y);
 		hover_since = platform_time() + 3600;   /* pas d'infobulle juste après un clic */
@@ -5000,6 +5394,16 @@ void core_mouse_down(int btn, int x, int y, int mods)
 	else if (btn == BTN_RIGHT) { drag = DRAG_ZOOM; drag_btn = btn; mx0 = x; my0 = y; }
 }
 
+/* position (x, y) de la vue sur les barres de défilement : SBH_* */
+static int sb_hit(int x, int y)
+{
+	float a, b, c, d, t0, t1;
+	if (y < 0 || !has_doc() || input_mode == INPUT_PASSWORD || show_help || show_props) return SBH_NONE;
+	if (vbar(&a, &b, &c, &d, &t0, &t1) && x >= a && y >= b && y < d) return y >= t0 && y < t1 ? SBH_VTHUMB : SBH_VTRACK;
+	if (hbar(&a, &b, &c, &d, &t0, &t1) && y >= b && x >= a && x < c) return x >= t0 && x < t1 ? SBH_HTHUMB : SBH_HTRACK;
+	return SBH_NONE;
+}
+
 void core_mouse_move(int x, int y, int mods)
 {
 	int dx, dy;
@@ -5034,9 +5438,10 @@ void core_mouse_move(int x, int y, int mods)
 		break;
 	}
 	case DRAG_NONE: {
-		int fh = y >= 0 ? find_bar_hit(x, y) : 0, nh = fh == 4 ? 0 : fh;
+		int fh = y >= 0 ? find_bar_hit(x, y) : 0, nh = fh == 4 ? 0 : fh, sh = sb_hit(x, y);
 		if (nh != find_hover) { find_hover = nh; dirty = 1; }
-		if (y >= 0 && !fh) {
+		if (sh != sb_hover || (sh == SBH_VTRACK && y != sb_hover_y)) { sb_hover = sh; sb_hover_y = y; dirty = 1; }
+		if (y >= 0 && !fh && !sh) {
 			int ht = text_at(x, y);
 			if (ht != hover_text) hover_text = ht;
 		} else hover_text = 0;
@@ -5105,6 +5510,7 @@ void core_wheel(float dy, float dx, int x, int y, int mods)
 	int zoom = (mods & LMOD_CTRL) ? !wheel_zoom : wheel_zoom;
 	dirty = 1;
 	if (show_help) { show_help = 0; return; }
+	if (show_props) { props_scroll -= dy * 3; return; }
 	if (y < bar_h) {   /* molette sur la barre : défile les onglets s'ils débordent */
 		tab_scroll -= (dy + dx) * 60 * ui;
 		return;
@@ -5224,9 +5630,23 @@ void core_key(int key, int mods)
 	}
 shortcuts:
 	if (show_help && (key == K_ESC || key == K_F1)) { show_help = 0; return; }
+	if (show_props) {
+		switch (key) {
+		case K_ESC: show_props = 0; return;
+		case K_UP: props_scroll -= 1; return;
+		case K_DOWN: props_scroll += 1; return;
+		case K_PGUP: props_scroll -= 10; return;
+		case K_PGDN: props_scroll += 10; return;
+		case K_HOME: props_scroll = 0; return;
+		case K_END: props_scroll = 1e9; return;
+		}
+		if (ctrl && key == 'C') { props_copy(); return; }
+		if (!(ctrl && key == 'D')) show_props = 0;   /* toute autre touche ferme le panneau, puis agit */
+	}
 	if (ctrl) {
 		switch (key) {
 		case 'G': start_goto(""); return;
+		case 'D': props_toggle(); return;
 		case 'C': copy_selection(); return;
 		case 'A': select_all(); return;
 		case '0': apply_fit(FIT_PAGE, current_page(), 0); return;
@@ -5315,6 +5735,7 @@ void core_char(unsigned c)
 		return;
 	}
 	if (show_help && c != 'h' && c != 'H' && c != '?') { show_help = 0; }
+	show_props = 0;
 	switch (c) {
 	case 'h': case 'H': case '?': show_help = !show_help; return;
 	case 'm': case 'M': toggle_wheel(); return;
@@ -5370,7 +5791,7 @@ void core_set_dpi(float d)
 	dpi = d;
 	ui = d / 96.0f;
 	gap = (int)lround(10 * ui);
-	sbw = (int)lround(12 * ui);
+	sbw = (int)lround(14 * ui);
 	bar_h = (int)lround(34 * ui);
 	vh = win_h - bar_h > 1 ? win_h - bar_h : 1;
 	sync_view();
