@@ -39,7 +39,7 @@ static int swallow_char;
 static int fullscreen;
 static WINDOWPLACEMENT saved_wp;
 static int buttons;
-static HCURSOR cur_arrow, cur_hand, cur_cross, cur_text;
+static HCURSOR cur_arrow, cur_hand, cur_cross, cur_text, cur_link;
 static int tracking;
 static HICON menu_icons[64];   /* icônes du menu « Ouvrir avec » (par identifiant de commande) */
 static int menu_icon_px = 16;
@@ -463,6 +463,14 @@ int platform_context_menu(const char *const *labels, const int *flags, int n, in
 	return track_menu(labels, flags, n, x, y, TPM_LEFTALIGN);
 }
 
+void platform_open_url(const char *utf8_url)
+{
+	wchar_t *w = to_wide(utf8_url);
+	if (!w) return;
+	ShellExecuteW(hwnd, L"open", w, NULL, NULL, SW_SHOWNORMAL);
+	free(w);
+}
+
 void platform_show_in_folder(const char *utf8_path)
 {
 	wchar_t *w = to_wide(utf8_path);
@@ -712,6 +720,7 @@ static void update_cursor(void)
 	case CUR_HAND: case CUR_AUTO: SetCursor(cur_hand); break;
 	case CUR_CROSS: SetCursor(cur_cross); break;
 	case CUR_TEXT: SetCursor(cur_text); break;
+	case CUR_LINK: SetCursor(cur_link); break;
 	default: SetCursor(cur_arrow); break;
 	}
 }
@@ -808,6 +817,7 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 			tracking = TrackMouseEvent(&tme);
 		}
 		core_mouse_move(GET_X_LPARAM(lp), GET_Y_LPARAM(lp), mods());
+		update_cursor();
 		refresh();
 		return 0;
 
@@ -879,6 +889,16 @@ static LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 		if (LOWORD(lp) == HTCLIENT) {
 			update_cursor();
 			return TRUE;
+		}
+		break;
+
+	case WM_SYSKEYDOWN:
+		/* Alt+← : revenir avant le dernier lien suivi (les autres touches Alt gardent leur rôle) */
+		if (wp == VK_LEFT) {
+			core_key(K_LEFT, mods());
+			update_cursor();
+			refresh();
+			return 0;
 		}
 		break;
 
@@ -1032,6 +1052,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show)
 
 	cur_arrow = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
 	cur_hand = LoadCursorW(NULL, (LPCWSTR)IDC_SIZEALL);
+	cur_link = LoadCursorW(NULL, (LPCWSTR)IDC_HAND);
 	cur_cross = LoadCursorW(NULL, (LPCWSTR)IDC_CROSS);
 	cur_text = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
 

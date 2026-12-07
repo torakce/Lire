@@ -95,6 +95,14 @@ struct Job {
 	Job *pnext, *pprev;     /* chaînage des jobs prêts d'une page */
 };
 
+/* hyperlien d'une page : zone (espace de la page), adresse, destination résolue pour un lien interne */
+typedef struct {
+	fz_rect r;
+	char *uri;
+	int page;               /* page de destination (lien interne), -1 pour un lien externe */
+	float x, y;             /* point visé dans la page de destination (NAN si non précisé) */
+} PLink;
+
 typedef struct {
 	fz_rect bounds;         /* limites de la page (pt), sans la rotation utilisateur */
 	fz_irect pbox;          /* boîte en pixels au zoom courant */
@@ -112,6 +120,8 @@ typedef struct {
 	int sstate;
 	int row;                /* rangée (une page, ou deux côte à côte) */
 	size_t sbytes;          /* mémoire du texte extrait */
+	PLink *links;           /* hyperliens, lus avec la première analyse de la page */
+	int nlinks, links_done;
 	fz_quad *fq;            /* résultats de la recherche (Ctrl+F) sur cette page */
 	int *fmark;             /* numéro du résultat de chaque quadrilatère */
 	int nfq, nfhits;
@@ -172,6 +182,8 @@ struct Tab {
 	long long file_size, file_mtime;
 	PropLine *xprops;                  /* propriétés techniques : analysées à la première ouverture du panneau */
 	int nxprops, xprops_cap, xscanned;
+	struct { int page; fz_point pt; } back[32];   /* positions avant les liens suivis (Alt+←) */
+	int nback;
 };
 
 /* Miniature pour l'historique : une copie de la display list de la page 1, rendue par un
@@ -879,7 +891,67 @@ static void worker_main(void *arg)
 static size_t fz_display_list_memory(fz_context *c, fz_display_list *l) { (void)c; return l ? (size_t)8 << 20 : 0; }
 #endif
 
-static fz_display_list *build_list(fz_context *c, fz_document *d, int i, fz_cookie *cookie, fz_rect *bounds)
+/* Hyperliens de la page : copiés hors de MuPDF ; les liens internes sont résolus ici
+   (le thread principal ne touche pas au document pendant que les chargeurs travaillent). */
+static void load_links(fz_context *c, fz_document *d, fz_page *page, PLink **out, int *nout)
+{
+	fz_link *links = NULL, *l;
+	PLink *v = NULL;
+	int n = 0, cap = 0;
+	fz_var(links);
+	fz_var(v);
+	fz_var(n);
+	fz_var(cap);
+	fz_try(c) {
+		links = fz_load_links(c, page);
+		for (l = links; l; l = l->next) {
+			PLink k;
+			if (!l->uri || !l->uri[0] || fz_is_empty_rect(l->rect)) continue;
+			k.r = l->rect;
+			k.page = -1;
+			k.x = k.y = NAN;
+			if (!fz_is_external_link(c, l->uri)) {
+				fz_link_dest dest = fz_resolve_link_dest(c, d, l->uri);
+				k.page = fz_page_number_from_location(c, d, dest.loc);
+				if (k.page < 0) continue;   /* destination introuvable */
+				if (dest.type == FZ_LINK_DEST_XYZ || dest.type == FZ_LINK_DEST_FIT_R ||
+						dest.type == FZ_LINK_DEST_FIT_H || dest.type == FZ_LINK_DEST_FIT_BH ||
+						dest.type == FZ_LINK_DEST_FIT_V || dest.type == FZ_LINK_DEST_FIT_BV) {
+					k.x = dest.x;
+					k.y = dest.y;
+				}
+			}
+			if (n == cap) {
+				PLink *nv = realloc(v, (cap = cap ? cap * 2 : 8) * sizeof *v);
+				if (!nv) break;
+				v = nv;
+			}
+			k.uri = strdup(l->uri);
+			if (!k.uri) break;
+			v[n++] = k;
+		}
+	}
+	fz_always(c)
+		fz_drop_link(c, links);
+	fz_catch(c) {
+		/* liens illisibles : la page reste affichée, on garde ceux déjà lus */
+	}
+	*out = v;
+	*nout = n;
+}
+
+static void free_links(Page *p)
+{
+	int k;
+	for (k = 0; k < p->nlinks; k++) free(p->links[k].uri);
+	free(p->links);
+	p->links = NULL;
+	p->nlinks = 0;
+	p->links_done = 0;
+}
+
+static fz_display_list *build_list(fz_context *c, fz_document *d, int i, fz_cookie *cookie, fz_rect *bounds,
+		PLink **links, int *nlinks)
 {
 	fz_page *page = NULL;
 	fz_device *dev = NULL;
@@ -894,6 +966,7 @@ static fz_display_list *build_list(fz_context *c, fz_document *d, int i, fz_cook
 		dev = fz_new_list_device(c, list);
 		fz_run_page(c, page, dev, fz_identity, cookie);
 		fz_close_device(c, dev);
+		if (links) load_links(c, d, page, links, nlinks);
 	}
 	fz_always(c) {
 		fz_drop_device(c, dev);
@@ -1097,6 +1170,8 @@ static void loader_main(void *arg)
 		fz_display_list *list;
 		fz_document *d;
 		fz_rect lb;
+		PLink *pl;
+		int nl, want_links;
 		/* miniature pour la page d'accueil : quand l'onglet affiché n'attend rien d'urgent */
 		if (!paused && thumb_q && !urgent_pending(t)) {
 			build_thumb(c);
@@ -1159,8 +1234,11 @@ static void loader_main(void *arg)
 		loader_page[k] = i;
 		loader_tab[k] = t;
 		lb = p->bounds;
+		want_links = !p->links_done;
+		nl = 0;
+		pl = NULL;
 		mutex_unlock(&mu);
-		list = build_list(c, d, i, &p->lcookie, &lb);
+		list = build_list(c, d, i, &p->lcookie, &lb, want_links ? &pl : NULL, &nl);
 
 		mutex_lock(&mu);
 		if (list && !p->lcookie.abort && !fz_is_empty_rect(lb) &&
@@ -1172,6 +1250,17 @@ static void loader_main(void *arg)
 		loader_busy[k] = 0;
 		loader_page[k] = -1;
 		loader_tab[k] = NULL;
+		if (want_links && list && !p->lcookie.abort && !p->links_done) {
+			p->links = pl;
+			p->nlinks = nl;
+			p->links_done = 1;
+			pl = NULL;
+		}
+		if (pl) {
+			int q;
+			for (q = 0; q < nl; q++) free(pl[q].uri);
+			free(pl);
+		}
 		if (p->lcookie.abort) {
 			fz_drop_display_list(c, list);
 			p->lstate = L_NONE;
@@ -1358,6 +1447,7 @@ static void tab_clear(Tab *t)
 	for (i = 0; i < t->npages; i++) {
 		fz_drop_display_list(ctx, t->pages[i].list);
 		fz_drop_stext_page(ctx, t->pages[i].stext);
+		free_links(&t->pages[i]);
 		free(t->pages[i].fq);
 		free(t->pages[i].fmark);
 	}
@@ -1783,6 +1873,123 @@ static int text_at(double x, double y)
 	if (!view_to_page(x, y, &i, &pt, 0)) return 0;
 	p = &T->pages[i];
 	return p->sstate == L_READY && p->stext && text_at_blocks(p->stext->first_block, pt);
+}
+
+/* ---------- hyperliens ---------- */
+
+static Tab *link_tab;                 /* lien sous le curseur (onglet, page, indice), page -1 si aucun */
+static int link_pg = -1, link_ix;
+static Tab *press_tab;                /* lien sous le clic gauche en cours, suivi si la souris n'a pas bougé */
+static int press_pg = -1, press_ix;
+
+static PLink *get_link(Tab *t, int pg, int ix)
+{
+	Page *p;
+	if (!t || t != T || !has_doc() || pg < 0 || pg >= t->npages) return NULL;
+	p = &t->pages[pg];
+	return p->links_done && ix >= 0 && ix < p->nlinks ? &p->links[ix] : NULL;
+}
+
+/* lien au point (x, y) de la vue : 1 et (page, indice) si trouvé */
+static int link_at(double x, double y, int *pg, int *ix)
+{
+	fz_point pt;
+	int i, k;
+	Page *p;
+	if (!view_to_page(x, y, &i, &pt, 0)) return 0;
+	p = &T->pages[i];
+	if (!p->links_done) return 0;
+	for (k = p->nlinks - 1; k >= 0; k--) {   /* le dernier dessiné est au-dessus */
+		fz_rect r = p->links[k].r;
+		if (pt.x >= r.x0 && pt.x < r.x1 && pt.y >= r.y0 && pt.y < r.y1) {
+			*pg = i;
+			*ix = k;
+			return 1;
+		}
+	}
+	return 0;
+}
+
+/* point du document au point (x, y) de la vue */
+static void view_point(double x, double y, int *page, fz_point *pt)
+{
+	Tab *t = T;
+	int i = page_at(t->sx + x, t->sy + y);
+	Page *p = &t->pages[i];
+	double u = clampd(x + t->sx - p->left, 0, p->pw), v = clampd(y + t->sy - p->top, 0, p->ph);
+	*pt = fz_transform_point(fz_make_point((float)(u + p->pbox.x0), (float)(v + p->pbox.y0)),
+			fz_invert_matrix(view_ctm(t->rot, t->scale)));
+	*page = i;
+}
+
+/* Affiche la page i en plaçant le point pt (espace de la page, coordonnées NAN ignorées)
+   à la fraction fy de la hauteur de la vue. */
+static void goto_point(int i, fz_point pt, double fy)
+{
+	Tab *t = T;
+	Page *p;
+	fz_point q;
+	i = clampi(i, 0, t->npages - 1);
+	goto_page(i);
+	p = &t->pages[i];
+	if (isnan(pt.x) && isnan(pt.y)) return;
+	q = fz_transform_point(fz_make_point(isnan(pt.x) ? p->bounds.x0 : pt.x, isnan(pt.y) ? p->bounds.y0 : pt.y),
+			view_ctm(t->rot, t->scale));
+	if (!isnan(pt.y) || t->rot % 180) t->sy = p->top + q.y - p->pbox.y0 - (fy > 0 ? fy * vh : gap);
+	if (t->cw > vw && (!isnan(pt.x) || t->rot % 180)) t->sx = p->left + q.x - p->pbox.x0 - (fy > 0 ? vw / 2.0 : gap);
+	clamp_scroll();
+	view_dirty = dirty = 1;
+}
+
+static int starts_with_ci(const char *s, const char *pre)
+{
+	for (; *pre; s++, pre++)
+		if (tolower((unsigned char)*s) != *pre) return 0;
+	return 1;
+}
+
+static void follow_link(PLink *l)
+{
+	char msg[300];
+	if (l->page >= 0) {
+		int pg;
+		fz_point here;
+		Tab *t = T;
+		view_point(vw / 2.0, vh / 2.0, &pg, &here);
+		if (t->nback == (int)(sizeof t->back / sizeof t->back[0])) {
+			memmove(t->back, t->back + 1, sizeof t->back - sizeof t->back[0]);
+			t->nback--;
+		}
+		t->back[t->nback].page = pg;
+		t->back[t->nback].pt = here;
+		t->nback++;
+		clear_selection();
+		goto_point(l->page, fz_make_point(l->x, l->y), 0);
+		snprintf(msg, sizeof msg, "Page %d  \xc2\xb7  Alt+\xe2\x86\x90 pour revenir", l->page + 1);
+		set_toast(msg);
+		return;
+	}
+	/* lien externe : seulement le web et le courrier (pas de programme ni de fichier lancé depuis un PDF) */
+	if (starts_with_ci(l->uri, "http://") || starts_with_ci(l->uri, "https://") ||
+			starts_with_ci(l->uri, "mailto:") || starts_with_ci(l->uri, "www.")) {
+		char url[2100];
+		snprintf(url, sizeof url, "%s%s", starts_with_ci(l->uri, "www.") ? "http://" : "", l->uri);
+		platform_open_url(url);
+		snprintf(msg, sizeof msg, "Ouverture dans le navigateur : %.200s", l->uri);
+	} else {
+		snprintf(msg, sizeof msg, "Lien non ouvert (type non pris en charge) : %.200s", l->uri);
+	}
+	set_toast(msg);
+}
+
+/* revient à la position d'avant le dernier lien suivi */
+static void go_back(void)
+{
+	Tab *t = T;
+	if (!has_doc()) return;
+	if (t->nback == 0) { set_toast("Aucun lien suivi \xc3\xa0 annuler"); return; }
+	t->nback--;
+	goto_point(t->back[t->nback].page, t->back[t->nback].pt, 0.5);
 }
 
 static void update_selection(void)
@@ -3468,6 +3675,7 @@ static const char *help_lines[][2] = {
 	{ "Page pr\xc3\xa9""c\xc3\xa9""dente / suivante", "Pg.Pr\xc3\xa9""c / Pg.Suiv" },
 	{ "Premi\xc3\xa8re / derni\xc3\xa8re page", "D\xc3\xa9""but / Fin" },
 	{ "Aller \xc3\xa0 la page", "Ctrl+G  ou taper le num\xc3\xa9ro" },
+	{ "Suivre un lien / revenir", "Clic sur le lien  /  Alt+\xe2\x86\x90  ou Retour arri\xc3\xa8re" },
 	{ "Deux pages / page de garde s\xc3\xa9par\xc3\xa9""e", "D  /  Maj+D  (ou bouton en haut \xc3\xa0 droite)" },
 	{ "Continu ou page par page", "C" },
 	{ "Rotation horaire", "R,  Ctrl+Maj++  ou bouton en haut \xc3\xa0 droite" },
@@ -4939,6 +5147,22 @@ static void draw_overlays(void)
 		draw_text(buf, px, 0, (float)(right - w - pad), (float)(bottom - st->h - pad / 2), 0xffe6e8eb);
 	}
 
+	/* adresse du lien survolé, en bas à gauche (comme un navigateur) */
+	if (drag == DRAG_NONE && hover == HIT_NONE && !show_help && !show_props) {
+		PLink *l = get_link(link_tab, link_pg, link_ix);
+		if (l) {
+			char lb[400];
+			int px = (int)(12 * ui), pad = (int)(7 * ui);
+			float bottom = (float)(vh - (T->cw > vw ? sbw : 0)) - 10 * ui;
+			TextTex *lt;
+			if (l->page >= 0) snprintf(lb, sizeof lb, "Aller \xc3\xa0 la page %d", l->page + 1);
+			else snprintf(lb, sizeof lb, "%.120s%s", l->uri, strlen(l->uri) > 120 ? "\xe2\x80\xa6" : "");
+			lt = text_get(lb, px, 0);
+			gfx_rect(10 * ui, bottom - lt->h - pad, 10 * ui + lt->w + 2 * pad, bottom, 0xe0202226);
+			draw_text(lb, px, 0, 10 * ui + pad, bottom - lt->h - pad / 2.0f, 0xffe6e8eb);
+		}
+	}
+
 	if (show_props) draw_props();
 
 	if (toast[0] && t < toast_until) {
@@ -5645,6 +5869,7 @@ void core_mouse_leave(void)
 	if (hover != HIT_NONE) { hover = HIT_NONE; dirty = 1; }
 	if (home_hover != HH_NONE) { home_hover = HH_NONE; dirty = 1; }
 	if (sb_hover != SBH_NONE) { sb_hover = SBH_NONE; dirty = 1; }
+	if (link_pg >= 0) { link_pg = -1; dirty = 1; }
 }
 
 void core_mouse_down(int btn, int x, int y, int mods)
@@ -5705,6 +5930,14 @@ void core_mouse_down(int btn, int x, int y, int mods)
 	if (btn == BTN_LEFT) {
 		fz_point pt;
 		int i;
+		int lp, lx;
+		/* un lien est suivi au relâchement si la souris n'a pas bougé (sinon : déplacement de la vue) */
+		if (!(mods & LMOD_SHIFT) && link_at(x, y, &lp, &lx)) {
+			clear_selection();
+			press_tab = T; press_pg = lp; press_ix = lx;
+			drag = DRAG_PAN; drag_btn = btn; mx0 = x; my0 = y;
+			return;
+		}
 		/* comme Acrobat : sur du texte, le clic gauche sélectionne ; ailleurs, il déplace la vue */
 		if (text_at(x, y) && view_to_page(x, y, &i, &pt, 0)) {
 			if ((mods & LMOD_SHIFT) && sel_on && sel_tab == T && sel_page == i) {
@@ -5776,9 +6009,17 @@ void core_mouse_move(int x, int y, int mods)
 		if (nh != find_hover) { find_hover = nh; dirty = 1; }
 		if (sh != sb_hover || (sh == SBH_VTRACK && y != sb_hover_y)) { sb_hover = sh; sb_hover_y = y; dirty = 1; }
 		if (y >= 0 && !fh && !sh) {
-			int ht = text_at(x, y);
+			int ht = text_at(x, y), lp = -1, lx = 0;
 			if (ht != hover_text) hover_text = ht;
-		} else hover_text = 0;
+			if (!show_help && !show_props && input_mode != INPUT_PASSWORD) link_at(x, y, &lp, &lx);
+			if (lp != link_pg || lx != link_ix || (lp >= 0 && link_tab != T)) {
+				link_tab = T; link_pg = lp; link_ix = lx;
+				dirty = 1;
+			}
+		} else {
+			hover_text = 0;
+			if (link_pg >= 0) { link_pg = -1; dirty = 1; }
+		}
 		break;
 	}
 	case DRAG_VBAR:
@@ -5821,6 +6062,13 @@ void core_mouse_up(int btn, int x, int y, int mods)
 		}
 	}
 	if (drag == DRAG_SELECT && !sel_moved) clear_selection();   /* simple clic sur du texte : désélectionne */
+	if (drag == DRAG_PAN && press_pg >= 0) {
+		PLink *l = abs(x - mx0) + abs(y - my0) <= 4 ? get_link(press_tab, press_pg, press_ix) : NULL;
+		press_pg = -1;
+		drag = DRAG_NONE;
+		if (l) follow_link(l);
+		link_pg = -1;
+	}
 	drag = DRAG_NONE;
 	view_dirty = dirty = 1;
 }
@@ -5831,6 +6079,14 @@ int core_mouse_double(int btn, int x, int y, int mods)
 	(void)mods;
 	if (btn != BTN_LEFT || y < bar_h || !has_doc() || input_mode != INPUT_NONE) return 0;
 	y -= bar_h;
+	{
+		int lp, lx;
+		if (link_at(x, y, &lp, &lx)) {   /* second clic sur un lien : déjà suivi au premier */
+			mx = x; my = y;
+			drag = DRAG_NONE;
+			return 1;
+		}
+	}
 	if (!text_at(x, y)) return 0;
 	select_unit(x, y, FZ_SELECT_WORDS);
 	mx = x; my = y;
@@ -6006,6 +6262,7 @@ shortcuts:
 	}
 	if (on_home()) { home_key(key); return; }
 	if (!has_doc()) return;
+	if (key == K_BACKSPACE || (key == K_LEFT && (mods & LMOD_ALT))) { go_back(); return; }
 	cur = current_page();
 	row = &T->rows[T->pages[cur].row];
 	switch (key) {
@@ -6097,7 +6354,9 @@ int core_input_mode(void) { return input_mode; }
 
 int core_cursor(void)
 {
+	if (drag == DRAG_PAN && press_pg >= 0) return CUR_LINK;
 	if (drag == DRAG_PAN) return CUR_HAND;
+	if (drag == DRAG_NONE && hover == HIT_NONE && get_link(link_tab, link_pg, link_ix)) return CUR_LINK;
 	if (drag == DRAG_AUTO) return CUR_AUTO;
 	if (drag == DRAG_SELECT || (drag == DRAG_NONE && hover_text && hover == HIT_NONE)) return CUR_TEXT;
 	if (drag == DRAG_ZOOM) return CUR_CROSS;
