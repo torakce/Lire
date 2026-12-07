@@ -14,7 +14,7 @@ enum {
 	K_TAB, K_F4, K_F3, K_DELETE
 };
 
-enum { CUR_ARROW, CUR_HAND, CUR_CROSS, CUR_AUTO, CUR_TEXT };
+enum { CUR_ARROW, CUR_HAND, CUR_CROSS, CUR_AUTO, CUR_TEXT, CUR_LINK };
 enum { INPUT_NONE, INPUT_GOTO, INPUT_PASSWORD, INPUT_FIND };
 
 int  core_init(int nthreads);            /* 0 si OK ; nthreads <= 0 : automatique */
@@ -80,6 +80,7 @@ double platform_time(void);                  /* secondes */
 /* menu contextuel au point (x, y) de la fenêtre (coin haut gauche) ; indice choisi ou -1 */
 int    platform_context_menu(const char *const *labels, const int *flags, int n, int x, int y);
 void   platform_show_in_folder(const char *utf8_path);   /* ouvre l'Explorateur sur le fichier */
+void   platform_open_url(const char *utf8_url);        /* ouvre une adresse web (navigateur, messagerie) */
 /* Fichiers (chemins UTF-8). Dossier de données de Lire, créé au besoin avec son sous-dossier
    « miniatures » (%LOCALAPPDATA%\Lire sous Windows) ; NULL si indisponible. */
 const char *platform_data_dir(void);

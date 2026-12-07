@@ -51,6 +51,7 @@ int platform_context_menu(const char *const *l, const int *f, int n, int x, int 
 	return r;
 }
 void platform_show_in_folder(const char *p) { printf("  [afficher dans le dossier] %s\n", p); }
+void platform_open_url(const char *u) { printf("  [navigateur] %s\n", u); }
 static char data_dir[1024];
 const char *platform_data_dir(void)
 {
@@ -335,6 +336,49 @@ int main(int argc, char **argv)
 		core_stats(st, sizeof st); printf("  %s\n", st);
 		core_shutdown();
 		printf("textures restantes : %ld octets\n", soft_tex_bytes);
+		return 0;
+	}
+	if (argc > 4 && !strcmp(argv[4], "liens")) {
+		/* hyperliens : repérage au curseur, clic, retour (Alt+←), glisser depuis un lien */
+		int bx[16], by[16], nb = 0, inband = 0, x, y, k;
+		const char *fit = getenv("LIRE_FIT");   /* « l » : pleine largeur (destination précise dans la page) */
+		core_open(file);
+		pump("ouverture", 120);
+		core_char(fit && fit[0] ? fit[0] : 'f');
+		pump("ajustement", 120);
+		for (y = 40; y < H && nb < 16; y += 3) {
+			int hit = 0;
+			for (x = 0; x < W && !hit; x += 10) {
+				core_mouse_move(x, y, 0);
+				if (core_cursor() == CUR_LINK) { hit = 1; if (!inband) { bx[nb] = x + 40; by[nb] = y; } }
+			}
+			if (hit && !inband) inband = 1;
+			else if (!hit && inband) { by[nb] = (by[nb] + y) / 2; nb++; inband = 0; }
+		}
+		printf("liens trouvés : %d\n", nb);
+		for (k = 0; k < nb; k++) {
+			core_mouse_move(bx[k], by[k], 0);
+			printf("lien %d en (%d,%d) : curseur %s\n", k, bx[k], by[k], core_cursor() == CUR_LINK ? "main (lien)" : "AUTRE");
+			snprintf(name, sizeof name, "l%02d_survol.png", k);
+			core_draw(); save(name);
+			core_mouse_down(BTN_LEFT, bx[k], by[k], 0);
+			core_mouse_up(BTN_LEFT, bx[k], by[k], 0);
+			pump("clic", 120);
+			printf("  -> page %d\n", core_current_page() + 1);
+			snprintf(name, sizeof name, "l%02d_apres.png", k);
+			save(name);
+			core_key(K_LEFT, LMOD_ALT);
+			pump("retour", 120);
+			printf("  retour -> page %d\n", core_current_page() + 1);
+		}
+		if (nb > 0) {
+			core_mouse_down(BTN_LEFT, bx[0], by[0], 0);
+			core_mouse_move(bx[0] + 60, by[0] + 60, 0);
+			core_mouse_up(BTN_LEFT, bx[0] + 60, by[0] + 60, 0);
+			pump("glisser depuis un lien", 120);
+			printf("glisser depuis un lien -> page %d (doit rester 1)\n", core_current_page() + 1);
+		}
+		core_shutdown();
 		return 0;
 	}
 	if (argc > 4 && !strcmp(argv[4], "proprietes")) {
