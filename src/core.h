@@ -59,6 +59,7 @@ int    core_tab_count(void);
 int    core_active_tab(void);
 void   core_stats(char *buf, int len);
 void   core_find_info(int *total, int *rank, int *pending, int *page);   /* recherche (tests) */
+const char *core_find_text(int *cur, int *anchor);                  /* champ de recherche (tests) */
 int    core_home_count(void);                                /* page d'accueil (tests) */
 int    core_home_card_center(int i, int *x, int *y);         /* 1 si la carte i est à l'écran */
 int    core_home_thumb(int i, int *w, int *h);               /* 1 si l'entrée i a une miniature */

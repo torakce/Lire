@@ -89,6 +89,10 @@ document, en partant de la page affichée. Elle ignore majuscules et accents («
 Tous les résultats sont surlignés en jaune, le résultat courant en orange, avec le compteur « 3 / 57 ».
 Sur un plan affiché en entier, où le texte est illisible, Lire zoome juste ce qu'il faut pour lire le résultat
 (et l'encadre) ; sinon le zoom ne change pas. Zoom, rotation, défilement et souris restent utilisables barre ouverte.
+Le champ se corrige comme un champ de saisie ordinaire : `←` `→` `Début` `Fin` déplacent le curseur (avec `Ctrl` : mot
+par mot, avec `Maj` : sélection), `Retour arrière` / `Suppr` effacent (avec `Ctrl` : un mot), `Ctrl+A` sélectionne le
+texte cherché, et la souris place le curseur (clic), sélectionne (glisser, `Maj+clic`) ou prend un mot (double-clic).
+`↑` `↓` `Page préc.` `Page suiv.` continuent de faire défiler le document.
 La recherche est linéaire (une page A0 chargée de cotes est parcourue en ~10 ms) et faite par tranches entre deux
 images : l'interface reste fluide, même sur un document de plusieurs centaines de pages. Comme pour la sélection,
 un texte « vectorisé » à l'export n'est pas cherchable.

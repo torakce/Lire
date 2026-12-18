@@ -543,6 +543,143 @@ int main(int argc, char **argv)
 		printf("textures restantes : %ld octets\n", soft_tex_bytes);
 		return 0;
 	}
+	if (argc > 4 && !strcmp(argv[4], "saisie")) {
+		/* champ de recherche : ← → Début Fin, Maj (sélection), Ctrl (mots), Retour arrière / Suppr,
+		   collage au curseur, Ctrl+A/C/X, souris (clic, Maj+clic, glisser, double-clic), texte long */
+		extern char paste_buf[256];
+		extern char last_clipboard[4096];
+		int cur, anc, tot, rk, pend, pg, k, p0, by = 34 + 8 + 16, fx0 = -1, fx1 = -1, x, fails = 0;
+		const char *q, *c;
+#define CHECK(cond, ...) do { int ok_; q = core_find_text(&cur, &anc); ok_ = (cond); if (!ok_) fails++; \
+		printf("  %s ", ok_ ? "ok  " : "ÉCHEC"); printf(__VA_ARGS__); printf("   [%s] curseur %d, sélection %d\n", q, cur, anc); } while (0)
+#define TYPE(s) for (c = (s); *c; c++) core_char((unsigned char)*c)
+#define WAIT_FIND() do { t0 = platform_time(); do { core_poll(); core_draw(); core_find_info(&tot, &rk, &pend, &pg); wait_wake(0.02); } \
+		while (pend && platform_time() - t0 < 60); } while (0)
+		core_open(file);
+		pump("ouverture", 120);
+		core_key(K_PGDN, 0); core_key(K_PGDN, 0);
+		pump("page 3", 120);
+		core_key('F', LMOD_CTRL);
+		TYPE("tolerence");
+		WAIT_FIND();
+		p0 = core_current_page();
+		printf("[tolerence] (faute de frappe) : %d résultats, page affichée %d\n", tot, p0 + 1);
+		/* le cas signalé : ← pour corriger le mot ne doit plus faire défiler le document */
+		for (k = 0; k < 3; k++) core_key(K_LEFT, 0);
+		CHECK(cur == 6 && core_current_page() == p0, "3 x ← : curseur avant « nce », page affichée %d (avant : %d)", core_current_page() + 1, p0 + 1);
+		core_key(K_BACKSPACE, 0);
+		core_char('a');
+		CHECK(!strcmp(q, "tolerance") && cur == 6, "Retour arrière + « a » : mot corrigé");
+		WAIT_FIND();
+		CHECK(tot > 0, "recherche relancée : %d résultats, courant %d (page %d)", tot, rk, pg + 1);
+		pump("  vue nette", 120);
+		save("g01_curseur_milieu.png");
+		core_key(K_RIGHT, 0);
+		CHECK(cur == 7, "→ : un caractère à droite");
+		core_key(K_HOME, 0);
+		CHECK(cur == 0 && anc == 0, "Début");
+		core_key(K_END, LMOD_SHIFT);
+		CHECK(cur == 9 && anc == 0, "Maj+Fin : tout sélectionné");
+		save("g02_selection.png");
+		core_key(K_LEFT, 0);
+		CHECK(cur == 0 && anc == 0, "← avec sélection : curseur au début de la sélection");
+		core_key(K_RIGHT, LMOD_SHIFT); core_key(K_RIGHT, LMOD_SHIFT);
+		TYPE("TA");
+		CHECK(!strcmp(q, "TAlerance") && cur == 2, "Maj+→ x2 puis frappe : la sélection est remplacée");
+		/* caractères accentués (2 octets) et mots */
+		core_key('A', LMOD_CTRL);
+		CHECK(cur == 9 && anc == 0, "Ctrl+A : tout le champ sélectionné");
+		core_char('p'); core_char('i'); core_char(0xe8); TYPE("ce usinage");
+		CHECK(!strcmp(q, "pi\xc3\xa8""ce usinage") && cur == 14, "frappe sur la sélection : remplacée");
+		core_key(K_LEFT, LMOD_CTRL);
+		CHECK(cur == 7, "Ctrl+← : début du mot « usinage »");
+		core_key(K_LEFT, LMOD_CTRL);
+		CHECK(cur == 0, "Ctrl+← : début du mot « pièce »");
+		core_key(K_RIGHT, LMOD_CTRL);
+		CHECK(cur == 7, "Ctrl+→ : début du mot suivant");
+		core_key(K_LEFT, LMOD_CTRL | LMOD_SHIFT);
+		CHECK(cur == 0 && anc == 7, "Ctrl+Maj+← : mot sélectionné");
+		core_key(K_HOME, 0); core_key(K_RIGHT, 0); core_key(K_RIGHT, 0);
+		CHECK(cur == 2, "Début, → x2");
+		core_key(K_RIGHT, 0);
+		CHECK(cur == 4, "→ sur « è » : saute ses 2 octets");
+		core_key(K_DELETE, 0);
+		CHECK(!strcmp(q, "pi\xc3\xa8""e usinage") && cur == 4, "Suppr : efface le caractère après le curseur");
+		core_key(K_BACKSPACE, 0);
+		CHECK(!strcmp(q, "pie usinage") && cur == 2, "Retour arrière : efface « è » entier");
+		core_key(K_END, 0);
+		core_key(K_BACKSPACE, LMOD_CTRL);
+		CHECK(!strcmp(q, "pie ") && cur == 4, "Ctrl+Retour arrière : efface le mot");
+		core_key(K_HOME, 0);
+		core_key(K_DELETE, LMOD_CTRL);
+		CHECK(!q[0] && cur == 0, "Ctrl+Suppr : efface le mot suivant, champ vide");
+		core_find_info(&tot, &rk, &pend, &pg);
+		CHECK(tot == 0, "champ vide : plus de résultats affichés");
+		/* collage au curseur, copier / couper */
+		TYPE("abc");
+		core_key(K_LEFT, 0);
+		snprintf(paste_buf, sizeof paste_buf, "XY\nligne 2");
+		core_key('V', LMOD_CTRL);
+		CHECK(!strcmp(q, "abXYc") && cur == 4, "Ctrl+V au curseur (première ligne seulement)");
+		core_key(K_LEFT, LMOD_SHIFT); core_key(K_LEFT, LMOD_SHIFT);
+		last_clipboard[0] = 0;
+		core_key('C', LMOD_CTRL);
+		CHECK(!strcmp(last_clipboard, "XY"), "Ctrl+C : sélection du champ copiée [%s]", last_clipboard);
+		core_key('X', LMOD_CTRL);
+		CHECK(!strcmp(q, "abc") && cur == 2 && !strcmp(last_clipboard, "XY"), "Ctrl+X : sélection coupée");
+		/* navigation dans le document toujours possible barre ouverte */
+		p0 = core_current_page();
+		core_key(K_PGDN, 0);
+		pump("  Page suiv. barre ouverte", 120);
+		CHECK(core_current_page() == p0 + 1 && cur == 2, "Page suiv. : le document défile (%d -> %d), le champ ne bouge pas", p0 + 1, core_current_page() + 1);
+		core_key(K_DOWN, 0);
+		CHECK(core_input_mode() == INPUT_FIND, "↓ : défilement, barre toujours ouverte");
+		/* souris : repérage du champ par le curseur texte */
+		core_key('A', LMOD_CTRL);
+		TYPE("lorem ipsum dolor");
+		save("g03_avant_clic.png");
+		for (x = W / 3; x < W; x++) {
+			core_mouse_move(x, by, 0);
+			if (core_cursor() == CUR_TEXT) { if (fx0 < 0) fx0 = x; fx1 = x; }
+		}
+		CHECK(fx0 > 0 && fx1 > fx0 + 50, "champ repéré à la souris : x de %d à %d (curseur texte)", fx0, fx1);
+		core_mouse_down(BTN_LEFT, fx0 + 2, by, 0); core_mouse_up(BTN_LEFT, fx0 + 2, by, 0);
+		CHECK(cur == 0 && anc == 0, "clic au bord gauche du champ : curseur au début");
+		core_mouse_down(BTN_LEFT, fx1 - 2, by, LMOD_SHIFT); core_mouse_up(BTN_LEFT, fx1 - 2, by, LMOD_SHIFT);
+		CHECK(cur == 17 && anc == 0, "Maj+clic au bout : sélection jusqu'à la fin");
+		core_mouse_down(BTN_LEFT, fx0 + 60, by, 0);
+		k = core_find_text(&cur, &anc) ? cur : -1;
+		core_mouse_move(fx0 + 2, by, 0);
+		core_mouse_up(BTN_LEFT, fx0 + 2, by, 0);
+		CHECK(cur == 0 && anc == k && k > 5 && k < 17, "glisser de x+60 vers le début : sélection 0..%d", k);
+		core_mouse_down(BTN_LEFT, fx0 + 10, by, 0); core_mouse_up(BTN_LEFT, fx0 + 10, by, 0);
+		core_mouse_double(BTN_LEFT, fx0 + 10, by, 0); core_mouse_up(BTN_LEFT, fx0 + 10, by, 0);
+		CHECK(anc == 0 && cur == 5, "double-clic : mot « lorem » sélectionné");
+		save("g04_double_clic.png");
+		/* texte plus long que le champ : la partie montrée suit le curseur */
+		core_key(K_END, 0);
+		TYPE(" sit amet consectetur adipiscing elit sed do eiusmod tempor");
+		save("g05_long_fin.png");
+		core_key(K_HOME, 0);
+		save("g06_long_debut.png");
+		for (k = 0; k < 8; k++) core_key(K_RIGHT, LMOD_CTRL);
+		save("g07_long_milieu.png");
+		CHECK(core_input_mode() == INPUT_FIND, "texte long, Ctrl+→ x8");
+		/* Ctrl+F rouvre avec le texte sélectionné ; Entrée annule la sélection */
+		core_key(K_ESC, 0);
+		core_key('F', LMOD_CTRL);
+		k = (int)strlen(core_find_text(&cur, &anc));
+		CHECK(cur == k && anc == 0, "Ctrl+F : texte gardé, tout sélectionné");
+		core_key(K_ENTER, 0);
+		CHECK(cur == k && anc == k, "Entrée : sélection annulée, curseur à la fin");
+		core_key(K_ESC, 0);
+		core_shutdown();
+		printf("%s : %d échec(s)\n", fails ? "ÉCHEC" : "OK", fails);
+		return fails != 0;
+#undef CHECK
+#undef TYPE
+#undef WAIT_FIND
+	}
 	if (argc > 4 && !strcmp(argv[4], "texte")) {
 		/* sélection de texte : survol (curseur texte), glisser, double-clic, Ctrl+C, Ctrl+A, clic dans le vide */
 		extern char last_clipboard[4096];
