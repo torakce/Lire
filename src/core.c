@@ -62,7 +62,7 @@ enum { J_IDLE, J_QUEUED, J_RUNNING, J_DONE, J_READY, J_FAILED };
 /* forme compacte d'une tuile calculée : unie (aucun pixel gardé), niveaux de gris ou couleur, compressée ou non */
 enum { PK_NONE, PK_FLAT, PK_GRAY, PK_GRAY_RAW, PK_COLOR, PK_COLOR_RAW };
 enum { FIT_NONE, FIT_PAGE, FIT_WIDTH };
-enum { DRAG_NONE, DRAG_PAN, DRAG_ZOOM, DRAG_VBAR, DRAG_HBAR, DRAG_AUTO, DRAG_SELECT };
+enum { DRAG_NONE, DRAG_PAN, DRAG_ZOOM, DRAG_VBAR, DRAG_HBAR, DRAG_AUTO, DRAG_SELECT, DRAG_FIND };
 enum { HIT_NONE = 0, HIT_PLUS, HIT_OPENWITH, HIT_VIEW, HIT_ROT_CCW, HIT_ROT_CW, HIT_PROPS, HIT_TAB = 100000, HIT_CLOSE = 200000 };
 
 typedef struct Job Job;
@@ -2082,19 +2082,24 @@ static char find_q[256];           /* texte cherché (UTF-8), gardé après ferm
 static unsigned find_gen = 1;
 static int find_page = -1, find_hit = -1;   /* résultat courant */
 static int find_want;              /* +1 / -1 : aller au résultat suivant / précédent dès qu'il est connu */
-static int find_fresh;             /* la prochaine frappe remplace le texte (barre rouverte) */
+static int find_cur, find_anchor;  /* champ de saisie : curseur et autre bout de la sélection (octets de find_q) */
+static int find_view;              /* premier octet affiché du champ (texte plus long que le champ) */
+static float find_tx;              /* abscisse (vue) où commencerait le texte du champ, octet 0 */
+static int find_px;                /* taille du texte du champ */
 static double find_due;            /* frappe en cours : recherche lancée un peu après */
 static int find_more;              /* des pages sont prêtes à être cherchées à l'image suivante */
 static float fbar_x0, fbar_y0, fbar_x1, fbar_y1, fbar_btn, fbtn_x[3];   /* barre de recherche (vue) */
+static float fbar_fx0, fbar_fx1;   /* champ de saisie (vue) */
 static int find_hover;             /* bouton survolé : 1 précédent, 2 suivant, 3 fermer */
 
-/* 0 hors de la barre de recherche, 4 dans la barre, 1..3 sur un bouton */
+/* 0 hors de la barre de recherche, 4 dans la barre, 5 dans le champ, 1..3 sur un bouton */
 static int find_bar_hit(int x, int y)
 {
 	int k;
 	if (input_mode != INPUT_FIND || x < fbar_x0 || x >= fbar_x1 || y < fbar_y0 || y >= fbar_y1) return 0;
 	for (k = 0; k < 3; k++)
 		if (x >= fbtn_x[k] && x < fbtn_x[k] + fbar_btn) return k + 1;
+	if (x >= fbar_fx0 && x < fbar_fx1) return 5;
 	return 4;
 }
 
@@ -2149,9 +2154,82 @@ static void find_open(void)
 	if (!has_doc()) return;
 	clear_selection();
 	input_mode = INPUT_FIND;
-	find_fresh = find_q[0] != 0;
+	find_anchor = 0;                    /* le texte gardé est sélectionné : la frappe le remplace */
+	find_cur = (int)strlen(find_q);
 	if (find_q[0] && !find_active()) find_restart(0);
 	dirty = 1;
+}
+
+/* ---- champ de saisie : curseur, sélection, édition (positions en octets de find_q) ---- */
+
+static int utf8_prev(const char *s, int i)
+{
+	if (i > 0) i--;
+	while (i > 0 && (s[i] & 0xc0) == 0x80) i--;
+	return i;
+}
+
+static int utf8_next(const char *s, int i)
+{
+	if (s[i]) i++;
+	while ((s[i] & 0xc0) == 0x80) i++;
+	return i;
+}
+
+/* lettre ou chiffre (les caractères non ASCII comptent comme des lettres : é, Ø, µ…) */
+static int find_word_char(int i)
+{
+	unsigned char c = (unsigned char)find_q[i];
+	return c >= 0x80 || isalnum(c);
+}
+
+/* Ctrl+← : début du mot précédent ; Ctrl+→ : début du mot suivant */
+static int find_word_left(int i)
+{
+	while (i > 0 && !find_word_char(utf8_prev(find_q, i))) i = utf8_prev(find_q, i);
+	while (i > 0 && find_word_char(utf8_prev(find_q, i))) i = utf8_prev(find_q, i);
+	return i;
+}
+
+static int find_word_right(int i)
+{
+	while (find_q[i] && find_word_char(i)) i = utf8_next(find_q, i);
+	while (find_q[i] && !find_word_char(i)) i = utf8_next(find_q, i);
+	return i;
+}
+
+/* déplace le curseur ; extend : la sélection s'étend jusqu'à lui (Maj) */
+static void find_caret(int pos, int extend)
+{
+	find_cur = pos;
+	if (!extend) find_anchor = pos;
+	dirty = 1;
+}
+
+/* remplace la sélection (ou insère au curseur) par les len premiers octets de s ;
+   ce qui ne tient pas est coupé sur un caractère entier. 1 si le texte a changé */
+static int find_insert(const char *s, size_t len)
+{
+	int a = find_cur < find_anchor ? find_cur : find_anchor, b = find_cur < find_anchor ? find_anchor : find_cur;
+	size_t n = strlen(find_q), room = sizeof find_q - 1 - (n - (size_t)(b - a));
+	if (len > room) {
+		len = room;
+		while (len > 0 && (s[len] & 0xc0) == 0x80) len--;
+	}
+	if (a == b && len == 0) return 0;
+	if (find_view > a) find_view = a;   /* reste au début d'un caractère */
+	memmove(find_q + a + len, find_q + b, n - b + 1);
+	memcpy(find_q + a, s, len);
+	find_cur = find_anchor = a + (int)len;
+	dirty = 1;
+	return 1;
+}
+
+/* le texte a changé : nouvelle recherche, ou plus de surlignages si le champ est vide */
+static void find_edited(void)
+{
+	if (find_q[0]) find_restart(1);
+	else { find_reset_results(find_tab); find_page = find_hit = -1; dirty = 1; }
 }
 
 /* Recherche linéaire maison : la recherche de MuPDF devient quadratique sur les plans
@@ -2404,6 +2482,14 @@ void core_find_info(int *total, int *rank, int *pending, int *page)
 	if (!find_active()) return;
 	find_counts(total, rank, pending);
 	*page = find_page;
+}
+
+/* texte du champ de recherche, curseur et autre bout de la sélection (banc de test) */
+const char *core_find_text(int *cur, int *anchor)
+{
+	*cur = find_cur;
+	*anchor = find_anchor;
+	return find_q;
 }
 
 /* une tranche de recherche (appelée à chaque image) */
@@ -3038,6 +3124,55 @@ static int draw_text(const char *s, int px, int bold, float x, float y, unsigned
 	if (t->tex)
 		gfx_image(t->tex, 0, 0, (float)t->w, (float)t->h, x, y, x + t->w, y + t->h, argb);
 	return t->w;
+}
+
+/* abscisse de chaque limite de caractère de find_q depuis le début du texte (x[i] pour
+   l'octet i quand un caractère y commence, et x[strlen]) : même calcul que fz_show_string */
+static float glyph_advance(int ucs, int px)
+{
+	float adv = 0;
+	fz_var(adv);
+	fz_try(ctx) {
+		fz_font *f = NULL;
+		int gid = fz_encode_character_with_fallback(ctx, font_regular, ucs, 0, FZ_LANG_UNSET, &f);
+		if (gid >= 0) adv = fz_advance_glyph(ctx, f, gid, 0) * px;
+	}
+	fz_catch(ctx)
+		adv = 0;
+	return adv;
+}
+
+static void find_layout(int px, float *x)
+{
+	int i = 0, ucs;
+	float acc = 0;
+	x[0] = 0;
+	while (find_q[i]) {
+		int k = fz_chartorune(&ucs, find_q + i), j;
+		acc += glyph_advance(ucs, px);
+		for (j = 1; j <= k; j++) x[i + j] = acc;   /* octets de suite : même abscisse que la limite suivante */
+		i += k;
+	}
+}
+
+/* position du curseur pour un clic à l'abscisse x (vue) : la limite la plus proche,
+   ou (nearest = 0) le début du caractère sous le clic */
+static int find_pos_at(int x, int nearest)
+{
+	float gx[sizeof find_q];
+	int i = 0, best = 0;
+	float d = 1e30f;
+	find_layout(find_px, gx);
+	for (;;) {
+		float e = fabsf(find_tx + gx[i] - x);
+		int nx = utf8_next(find_q, i);
+		if (!nearest) {
+			if (!find_q[i] || x < find_tx + gx[nx]) return i;
+		} else if (e < d) { d = e; best = i; }
+		if (!find_q[i]) break;
+		i = nx;
+	}
+	return best;
 }
 
 /* icônes de rotation (flèche circulaire), dessinées avec MuPDF */
@@ -5179,7 +5314,6 @@ static void draw_overlays(void)
 		int px = (int)(14 * ui), total, rank, pending, k;
 		float pad = 8 * ui, fw = 230 * ui, wc, h, x0, y0 = 8 * ui, x1, fx0, fx1, tx, ty;
 		char cnt[96];
-		const char *shown = find_q;
 		find_counts(&total, &rank, &pending);
 		if (!find_q[0]) cnt[0] = 0;
 		else if (pending && total == 0) snprintf(cnt, sizeof cnt, "recherche\xe2\x80\xa6");
@@ -5200,19 +5334,39 @@ static void draw_overlays(void)
 		tx += draw_text("Rechercher", px, 1, tx, ty, 0xff9aa0a8) + pad;
 		/* champ de saisie */
 		fx0 = tx; fx1 = tx + fw;
+		fbar_fx0 = fx0; fbar_fx1 = fx1;
 		gfx_rect(fx0, y0 + 5 * ui, fx1, y0 + h - 5 * ui, 0xff3a3d42);
 		gfx_rect(fx0 + 1, y0 + 5 * ui + 1, fx1 - 1, y0 + h - 5 * ui - 1, 0xff141518);
-		/* texte trop long : on montre la fin */
-		while (*shown && text_measure(shown, px, 0) > fw - 14 * ui) {
-			shown++;
-			while ((*shown & 0xc0) == 0x80) shown++;
-		}
-		if (*shown) {
-			float w = (float)text_width(shown, px, 0);
-			if (find_fresh) gfx_rect(fx0 + 5 * ui, y0 + 7 * ui, fx0 + 5 * ui + w, y0 + h - 7 * ui, 0xff3d6fb0);
-			draw_text(shown, px, 0, fx0 + 5 * ui, ty, 0xffffffff);
-			if (!find_fresh) gfx_rect(fx0 + 5 * ui + w - 1, y0 + 9 * ui, fx0 + 5 * ui + w + 0.6f * ui, y0 + h - 9 * ui, 0xffffffff);
+		find_px = px;
+		if (find_q[0]) {
+			/* texte plus long que le champ : on en montre la partie autour du curseur */
+			float gx[sizeof find_q], avail = fw - 14 * ui, ox = fx0 + 5 * ui + 1;   /* draw_text décale d'1 px */
+			int n = (int)strlen(find_q), e, sa, sb;
+			char vis[sizeof find_q];
+			if (find_cur > n) find_cur = n;
+			if (find_anchor > n) find_anchor = n;
+			find_layout(px, gx);
+			if (find_view > find_cur) find_view = find_cur;
+			while (find_view < find_cur && gx[find_cur] - gx[find_view] > avail) find_view = utf8_next(find_q, find_view);
+			while (find_view > 0 && gx[n] - gx[utf8_prev(find_q, find_view)] <= avail) find_view = utf8_prev(find_q, find_view);
+			find_tx = ox - gx[find_view];
+			for (e = find_view; find_q[e] && gx[utf8_next(find_q, e)] - gx[find_view] <= avail; e = utf8_next(find_q, e)) {}
+			/* sélection (surlignée), texte, curseur */
+			sa = find_cur < find_anchor ? find_cur : find_anchor;
+			sb = find_cur < find_anchor ? find_anchor : find_cur;
+			if (sa < find_view) sa = find_view;
+			if (sb > e) sb = e;
+			if (sa < sb) gfx_rect(find_tx + gx[sa], y0 + 7 * ui, find_tx + gx[sb], y0 + h - 7 * ui, 0xff3d6fb0);
+			memcpy(vis, find_q + find_view, e - find_view);
+			vis[e - find_view] = 0;
+			if (vis[0]) draw_text(vis, px, 0, fx0 + 5 * ui, ty, 0xffffffff);
+			if (find_cur == find_anchor) {
+				float cx = find_tx + gx[find_cur] - 0.5f * ui;
+				gfx_rect(cx, y0 + 9 * ui, cx + 1.2f * ui, y0 + h - 9 * ui, 0xffffffff);
+			}
 		} else {
+			find_view = find_cur = find_anchor = 0;
+			find_tx = fx0 + 5 * ui + 1;
 			gfx_rect(fx0 + 6 * ui, y0 + 9 * ui, fx0 + 6 * ui + 1.2f * ui, y0 + h - 9 * ui, 0xffffffff);
 			draw_text("Entr\xc3\xa9""e : suivant", px - 1, 0, fx0 + 12 * ui, ty + 1, 0xff6c7178);
 		}
@@ -5905,7 +6059,11 @@ void core_mouse_down(int btn, int x, int y, int mods)
 				if (fh == 1) find_move(-1);
 				else if (fh == 2) find_move(1);
 				else if (fh == 3) find_close();
-				else find_fresh = 0;   /* clic dans le champ : on continue le texte */
+				else if (fh == 5) {   /* clic dans le champ : place le curseur (Maj : étend la sélection) ; glisser sélectionne */
+					find_caret(find_pos_at(x, 1), mods & LMOD_SHIFT);
+					drag = DRAG_FIND;
+					drag_btn = btn;
+				}
 			}
 			return;
 		}
@@ -5994,6 +6152,9 @@ void core_mouse_move(int x, int y, int mods)
 	case DRAG_AUTO:
 		dirty = 1;
 		break;
+	case DRAG_FIND:
+		if (input_mode == INPUT_FIND) find_caret(find_pos_at(x, 1), 1);
+		break;
 	case DRAG_SELECT: {
 		fz_point pt;
 		int i;
@@ -6005,7 +6166,7 @@ void core_mouse_move(int x, int y, int mods)
 		break;
 	}
 	case DRAG_NONE: {
-		int fh = y >= 0 ? find_bar_hit(x, y) : 0, nh = fh == 4 ? 0 : fh, sh = sb_hit(x, y);
+		int fh = y >= 0 ? find_bar_hit(x, y) : 0, nh = fh >= 4 ? 0 : fh, sh = sb_hit(x, y);
 		if (nh != find_hover) { find_hover = nh; dirty = 1; }
 		if (sh != sb_hover || (sh == SBH_VTRACK && y != sb_hover_y)) { sb_hover = sh; sb_hover_y = y; dirty = 1; }
 		if (y >= 0 && !fh && !sh) {
@@ -6077,6 +6238,21 @@ void core_mouse_up(int btn, int x, int y, int mods)
 int core_mouse_double(int btn, int x, int y, int mods)
 {
 	(void)mods;
+	if (btn == BTN_LEFT && y >= bar_h && find_bar_hit(x, y - bar_h) == 5) {
+		/* double-clic dans le champ de recherche : le mot (ou la suite d'espaces) sous le curseur */
+		int p = find_pos_at(x, 0), a, b, w;
+		if (!find_q[p]) p = utf8_prev(find_q, p);   /* après la fin du texte : son dernier caractère */
+		w = find_q[p] ? find_word_char(p) : 0;
+		a = b = p;
+		while (a > 0 && find_word_char(utf8_prev(find_q, a)) == w) a = utf8_prev(find_q, a);
+		while (find_q[b] && find_word_char(b) == w) b = utf8_next(find_q, b);
+		find_anchor = a;
+		find_cur = b;
+		mx = x; my = y - bar_h;
+		drag = DRAG_NONE;
+		dirty = 1;
+		return 1;
+	}
 	if (btn != BTN_LEFT || y < bar_h || !has_doc() || input_mode != INPUT_NONE) return 0;
 	y -= bar_h;
 	{
@@ -6142,26 +6318,10 @@ void core_key(int key, int mods)
 				char *c = platform_get_clipboard();
 				if (c) {
 					char *nl = strpbrk(c, "\r\n"), *tb;
-					size_t n, k;
 					if (nl) *nl = 0;                         /* première ligne seulement */
 					for (tb = c; *tb; tb++) if (*tb == '\t') *tb = ' ';
-					if (find_fresh) find_q[0] = 0;
-					find_fresh = 0;
-					n = strlen(find_q);
-					snprintf(find_q + n, sizeof find_q - n, "%s", c);
-					/* texte tronqué : ne pas laisser un caractère UTF-8 coupé en deux */
-					k = strlen(find_q);
-					if (k + 1 >= sizeof find_q) {
-						size_t b = k;
-						while (b > 0 && ((unsigned char)find_q[b - 1] & 0xc0) == 0x80) b--;
-						if (b > 0 && ((unsigned char)find_q[b - 1] & 0x80)) {
-							unsigned char lead = (unsigned char)find_q[b - 1];
-							size_t need = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : 2;
-							if (k - (b - 1) < need) find_q[b - 1] = 0;
-						}
-					}
+					if (find_insert(c, strlen(c))) find_edited();   /* au curseur, à la place de la sélection */
 					free(c);
-					if (find_q[0]) find_restart(1);
 				}
 				return;
 			}
@@ -6175,28 +6335,43 @@ void core_key(int key, int mods)
 		return;
 	}
 	if (input_mode == INPUT_FIND) {
+		/* champ de saisie : ← → Début Fin déplacent le curseur (Ctrl : par mot, Maj : sélection),
+		   Retour arrière et Suppr effacent (Ctrl : un mot) ; ↑ ↓ Page préc./suiv. font défiler le document */
+		int n = (int)strlen(find_q), alt = mods & LMOD_ALT;
+		int a = find_cur < find_anchor ? find_cur : find_anchor, b = find_cur < find_anchor ? find_anchor : find_cur;
 		if (key == K_ENTER) {
-			find_fresh = 0;
+			find_anchor = find_cur;   /* la frappe suivante s'ajoute au texte */
 			if (find_active()) {
 				if (find_due > platform_time()) find_due = 0;   /* lance tout de suite */
 				find_move(shift ? -1 : 1);
 			}
 		} else if (key == K_ESC) {
 			find_close();
-		} else if (key == K_BACKSPACE) {
-			int n = (int)strlen(find_q);
-			if (find_fresh) n = 0;
-			else {
-				while (n > 0 && (find_q[n - 1] & 0xc0) == 0x80) n--;
-				if (n > 0) n--;
-			}
-			find_q[n] = 0;
-			find_fresh = 0;
-			if (find_q[0]) find_restart(1);
-			else { find_reset_results(find_tab); find_page = find_hit = -1; dirty = 1; }
-		} else if (key == K_PGDN || key == K_PGUP || key == K_HOME || key == K_END ||
-				key == K_UP || key == K_DOWN || key == K_LEFT || key == K_RIGHT) {
-			int m = input_mode;   /* la navigation reste possible, barre ouverte */
+		} else if (key == K_BACKSPACE || key == K_DELETE) {
+			if (a == b)
+				find_anchor = key == K_BACKSPACE ? (ctrl ? find_word_left(find_cur) : utf8_prev(find_q, find_cur))
+				                                 : (ctrl ? find_word_right(find_cur) : utf8_next(find_q, find_cur));
+			if (find_insert("", 0)) find_edited();
+		} else if ((key == K_LEFT || key == K_RIGHT) && !alt) {
+			int p;
+			if (a != b && !shift) p = key == K_LEFT ? a : b;   /* sélection : le curseur va à son bord */
+			else if (key == K_LEFT) p = ctrl ? find_word_left(find_cur) : utf8_prev(find_q, find_cur);
+			else p = ctrl ? find_word_right(find_cur) : utf8_next(find_q, find_cur);
+			find_caret(p, shift);
+		} else if ((key == K_HOME || key == K_END) && !ctrl) {
+			find_caret(key == K_HOME ? 0 : n, shift);
+		} else if (ctrl && key == 'A') {
+			find_anchor = 0;
+			find_cur = n;
+		} else if (ctrl && (key == 'C' || key == 'X') && a != b && !(sel_on && sel_tab == T)) {
+			/* copie du texte sélectionné dans le champ (une sélection dans le document passe avant) */
+			char t[sizeof find_q];
+			memcpy(t, find_q + a, b - a);
+			t[b - a] = 0;
+			platform_set_clipboard(t);
+			if (key == 'X' && find_insert("", 0)) find_edited();
+		} else if (key == K_PGDN || key == K_PGUP || key == K_UP || key == K_DOWN || key == K_LEFT) {
+			int m = input_mode;   /* la navigation reste possible, barre ouverte (et Alt+← pour revenir) */
 			input_mode = INPUT_NONE;
 			core_key(key, mods);
 			input_mode = m;
@@ -6301,18 +6476,9 @@ void core_char(unsigned c)
 		return;
 	}
 	if (input_mode == INPUT_FIND) {
-		size_t n;
+		char tmp[8];
 		if (c < 32 || c == 127) return;   /* 127 : Ctrl+Retour arrière */
-		if (find_fresh) find_q[0] = 0;
-		find_fresh = 0;
-		n = strlen(find_q);
-		if (n + 5 < sizeof find_q) {
-			char tmp[8];
-			int k = fz_runetochar(tmp, (int)c);
-			memcpy(find_q + n, tmp, k);
-			find_q[n + k] = 0;
-			find_restart(1);
-		}
+		if (find_insert(tmp, fz_runetochar(tmp, (int)c))) find_edited();   /* au curseur, à la place de la sélection */
 		return;
 	}
 	if (input_mode == INPUT_PASSWORD) {
@@ -6354,6 +6520,7 @@ int core_input_mode(void) { return input_mode; }
 
 int core_cursor(void)
 {
+	if (drag == DRAG_FIND || (drag == DRAG_NONE && find_bar_hit(mx, my) == 5)) return CUR_TEXT;
 	if (drag == DRAG_PAN && press_pg >= 0) return CUR_LINK;
 	if (drag == DRAG_PAN) return CUR_HAND;
 	if (drag == DRAG_NONE && hover == HIT_NONE && get_link(link_tab, link_pg, link_ix)) return CUR_LINK;
